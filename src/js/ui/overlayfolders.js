@@ -4,6 +4,12 @@
   with (scope) {
   const transparentavatar = "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=";
   const pendingfolderimages = new Set();
+  const queuedfolderimages = [];
+  const folderimageconcurrency = 6;
+  const folderimagedelay = 40;
+  let activefolderimages = 0;
+  let folderimageloadtimer = 0;
+  let nextfolderimageload = 0;
   const folderimageobserver = new IntersectionObserver(entries => {
     for (const entry of entries) {
       const image = entry.target;
@@ -11,20 +17,66 @@
     }
   });
 
+  function pumpfolderimages() {
+    if (Date.now() < nextfolderimageload) {
+      if (!folderimageloadtimer && queuedfolderimages.length) {
+        folderimageloadtimer = setTimeout(() => {
+          folderimageloadtimer = 0;
+          pumpfolderimages();
+        }, nextfolderimageload - Date.now());
+      }
+      return;
+    }
+    while (activefolderimages < folderimageconcurrency && queuedfolderimages.length) {
+      const image = queuedfolderimages.shift();
+      image.dataset.tumqueued = "";
+      if (!image.isConnected) {
+        pendingfolderimages.delete(image);
+        continue;
+      }
+      const source = image.dataset.tumlazy;
+      if (!source) {
+        pendingfolderimages.delete(image);
+        continue;
+      }
+      if (!folderimageinview(image) || !root || !root.classList.contains("tumactive")) {
+        folderimageobserver.observe(image);
+        continue;
+      }
+      activefolderimages++;
+      nextfolderimageload = Date.now() + folderimagedelay;
+      image.removeAttribute("data-tumlazy");
+      image.dataset.tumloadedurl = source;
+      image.loading = "eager";
+      const finish = () => {
+        activefolderimages = Math.max(0, activefolderimages - 1);
+        pendingfolderimages.delete(image);
+        pumpfolderimages();
+      };
+      image.addEventListener("load", finish, {once: true});
+      image.addEventListener("error", finish, {once: true});
+      image.src = source;
+      if (queuedfolderimages.length && activefolderimages < folderimageconcurrency) {
+        folderimageloadtimer = setTimeout(() => {
+          folderimageloadtimer = 0;
+          pumpfolderimages();
+        }, folderimagedelay);
+        break;
+      }
+    }
+  }
+
   function loadfolderimage(image) {
     if (!image.isConnected) {
       folderimageobserver.unobserve(image);
       pendingfolderimages.delete(image);
       return;
     }
-    const source = image.dataset.tumlazy;
-    if (!source) return;
-    image.removeAttribute("data-tumlazy");
-    image.dataset.tumloadedurl = source;
-    image.loading = "eager";
-    image.src = source;
+    if (!image.dataset.tumlazy || image.dataset.tumqueued) return;
+    image.dataset.tumqueued = "true";
+    queuedfolderimages.push(image);
     folderimageobserver.unobserve(image);
-    pendingfolderimages.delete(image);
+    pumpfolderimages();
   }
 
   function observefolderimages(container) {
@@ -259,7 +311,7 @@
     } else {
       const src = {type: "folder", id: f.id};
       const foldercount = tum.folders.list().length;
-      const memberpage = Math.max(1, Math.min(memberpagecap, Math.floor(240 / Math.max(1, foldercount))));
+      const memberpage = Math.max(1, Math.min(memberpagecap, Math.floor(360 / Math.max(1, foldercount))));
       let shown = Math.min(members.length, Math.max(memberpage, showncap.get(f.id) || 0));
       let query = "";
       const matchesquery = member => [
@@ -370,7 +422,6 @@
         title: T("folder.openblocked.title", m.handle),
         body: T("folder.openblocked.body", m.handle),
         oklabel: T("folder.openprofile"),
-        positive: true,
         onok: go
       });
     } else go();

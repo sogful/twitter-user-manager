@@ -330,6 +330,23 @@
     }
     return null;
   }
+  function profilemissing(response) {
+    if (!response) return false;
+    if (response.status === 404) return true;
+    const pending = [response];
+    let budget = 30000;
+    while (pending.length && budget-- > 0) {
+      const value = pending.pop();
+      if (!value || typeof value !== "object") continue;
+      const marker = [value.__typename, value.name, value.code, value.type].filter(item => typeof item === "string" || typeof item === "number").join(" ").toLowerCase().replace(/[^a-z]/g, "");
+      if (/(?:user|account)(?:unavailable|tombstone|notfound|suspended|deactivated|deleted)/.test(marker)) return true;
+      const message = [value.reason, value.message, value.text, value.error, value.description].filter(item => typeof item === "string").join(" ").toLowerCase();
+      const missing = /\b(?:suspend\w*|deactivat\w*|delet\w*|unavailable|not found|does not exist|doesn't exist|no longer exists|could not find|cannot find|unable to find|could not be found|cannot be found)\b/;
+      if (/\b(?:account|user)\b/.test(message) && missing.test(message)) return true;
+      for (const child of Object.values(value)) if (child && typeof child === "object") pending.push(child);
+    }
+    return false;
+  }
   async function requestprofile(member) {
     const byhandle = member.handle ? {qid: "Gb-d6r0vxPOADdG62OEBpQ", operation: "UserByScreenName", variables: {screen_name: member.handle, withGrokTranslatedBio: true}} : null;
     const byid = member.userid ? {qid: "VQfQ9wwYdk6j_u2O4vt64Q", operation: "UserByRestId", variables: {userId: String(member.userid), withGrokTranslatedBio: true}} : null;
@@ -346,17 +363,18 @@
       if (response && response.status === 429) return {ok: false, retry: true, missing: false, rateLimitReset: response.rateLimitReset};
       const user = parsed(response);
       if (user && (!member.userid || String(user.userid) === String(member.userid))) return {ok: true, user};
-      handlemissing = !!(response && response.status === 404);
+      handlemissing = profilemissing(response);
     }
     if (byid) {
       const response = await query(byid);
       if (response && response.status === 429) return {ok: false, retry: true, missing: false, rateLimitReset: response.rateLimitReset};
       const user = parsed(response);
-      if (!user) return {ok: false, retry: false, missing: !!(response && response.status === 404)};
+      if (!user) return {ok: false, retry: false, missing: profilemissing(response) || handlemissing};
       const current = await query({qid: "Gb-d6r0vxPOADdG62OEBpQ", operation: "UserByScreenName", variables: {screen_name: user.handle, withGrokTranslatedBio: true}});
       if (current && current.status === 429) return {ok: false, retry: true, missing: false, rateLimitReset: current.rateLimitReset};
       const refreshed = parsed(current);
       if (refreshed && String(refreshed.userid) === String(user.userid)) return {ok: true, user: refreshed};
+      if (profilemissing(current)) return {ok: false, retry: false, missing: true};
       return {ok: true, user};
     }
     return {ok: false, retry: false, missing: handlemissing};
