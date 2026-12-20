@@ -79,6 +79,7 @@
   const NS = ACCT ? "a" + ACCT + (DELEGATE ? ".d" + DELEGATE : "") + "." : "";
   let currentscope = NS;
   const sharehost = location.hostname === "list.coolsite.cv";
+  let accountloaded = !sharehost || !coolchromiumuser;
   let resolveaccountready;
   const accountready = new Promise(resolve => {resolveaccountready = resolve});
 
@@ -88,6 +89,7 @@
       const scope = result && typeof result["tum.lastscope"] === "string" && /^a\d+(?:\.d[A-Za-z0-9_]+)?\.$/.test(result["tum.lastscope"])
         ? result["tum.lastscope"] : "";
       currentscope = scope;
+      accountloaded = true;
       const match = /^a(\d+)(?:\.d([A-Za-z0-9_]+))?\.$/.exec(scope);
       window.tum.accountid = match ? match[1] : null;
       window.tum.accountprofile = match && match[2] ? match[2] : window.tum.accountid;
@@ -151,12 +153,30 @@
 
   /*//////////////////////////////////////////////////////////////////////*/
 
+  function equal(first, second) {
+    if (first === second) return true;
+    if (!first || !second || typeof first !== "object" || typeof second !== "object") return false;
+    if (Array.isArray(first)) {
+      if (!Array.isArray(second) || first.length !== second.length) return false;
+      for (let i = 0; i < first.length; i++) if (!equal(first[i], second[i])) return false;
+      return true;
+    }
+    if (Array.isArray(second)) return false;
+    for (const key in first) {
+      if (Object.hasOwn(first, key) && !equal(first[key], second[key])) return false;
+    }
+    for (const key in second) {
+      if (Object.hasOwn(second, key) && second[key] !== undefined && !Object.hasOwn(first, key)) return false;
+    }
+    return true;
+  }
+
   function create(key, opts) {
     function storagekey() {return opts && opts.global ? key : currentscope + key}
     const listeners = new Set();
-    let writequeue = Promise.resolve();
-    let pendingwrites = 0;
-    let latestjson = "";
+    const batches = new Map();
+    const writes = new Map();
+    let revision = 0;
     function notify(v) {for (const cb of listeners) try {cb(v)} catch {}}
 
     async function get() {
@@ -174,31 +194,58 @@
     }
 
     function set(value) {
-      return accountready.then(() => {
-        const rk = storagekey();
-        let copy = value;
-        try {copy = JSON.parse(JSON.stringify(value))} catch {}
+      if (!accountloaded) return accountready.then(() => set(value));
+      const rk = storagekey();
+      revision++;
+      const pending = batches.get(rk);
+      if (pending) {
+        pending.value = value;
+        return pending.done;
+      }
+      const batch = {value};
+      batches.set(rk, batch);
+      batch.done = Promise.resolve().then(() => {
+        batches.delete(rk);
         if (!coolchromiumuser) {
-          try {localStorage.setItem(rk, JSON.stringify(copy))} catch {}
+          try {localStorage.setItem(rk, JSON.stringify(batch.value))} catch {}
           return;
         }
-        try {latestjson = JSON.stringify(copy)} catch {latestjson = ""}
-        pendingwrites++;
-        writequeue = writequeue.catch(() => {}).then(() => new Promise(res => {
-          chrome.storage.local.set({[rk]: copy}, () => {void chrome.runtime.lastError; pendingwrites--; res()});
-        }));
-        return writequeue;
+        const previous = writes.get(rk);
+        const send = () => new Promise(resolve => {
+          chrome.storage.local.set({[rk]: batch.value}, () => {void chrome.runtime.lastError; resolve()});
+        });
+        writes.set(rk, batch);
+        if (previous) {
+          batch.value = key === "tum.folders" ? batch.value.map(folder => ({...folder})) : JSON.parse(JSON.stringify(batch.value));
+          return previous.done.catch(() => {}).then(send);
+        }
+        return send();
+      }).finally(() => {
+        if (writes.get(rk) !== batch) return;
+        writes.delete(rk);
+        if (!batch.conflict || batches.has(rk) || storagekey() !== rk) return;
+        const expected = revision;
+        chrome.storage.local.get([rk], values => {
+          if (chrome.runtime.lastError || revision !== expected || storagekey() !== rk) return;
+          notify(values[rk]);
+        });
       });
+      return batch.done;
     }
 
     if (coolchromiumuser) {
       chrome.storage.onChanged.addListener((changes, area) => {
         const rk = storagekey();
-        if (area !== "local" || !changes[rk]) return;
-        let incoming = "";
-        try {incoming = JSON.stringify(changes[rk].newValue)} catch {}
-        if (pendingwrites && incoming !== latestjson) return;
-        notify(changes[rk].newValue);
+        if (area !== "local" || !changes[rk] || !listeners.size) return;
+        revision++;
+        if (batches.has(rk)) return;
+        const pending = writes.get(rk);
+        const value = changes[rk].newValue;
+        if (pending) {
+          pending.conflict = !equal(value, pending.value);
+          if (pending.conflict || key === "tum.folders") return;
+        }
+        notify(value);
       });
     } else {
       window.addEventListener("storage", e => {
@@ -215,5 +262,6 @@
 
   window.tum.storage = create("tum.folders");
   window.tum.storage.create = create;
+  window.tum.storage.equal = equal;
   window.tum.storage.accountready = accountready;
 })();

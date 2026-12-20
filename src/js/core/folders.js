@@ -40,8 +40,118 @@
     return result;
   }
 
-  function emit() {for (const cb of listeners) try {cb(list.slice())} catch {}}
+  let deferred = false;
+  function emit(silent) {
+    if (silent) {
+      if (!deferred) queueMicrotask(() => {if (deferred) emit()});
+      deferred = true;
+      return;
+    }
+    deferred = false;
+    for (const cb of listeners) try {cb(list.slice())} catch {}
+  }
+  const layoutstore = tum.storage.create("tum.folderlayout");
+  const layoutkeys = ["x", "y", "scalex", "scaley", "cat", "sort", "badgefilters"];
+  let positions = new Map();
+  function readlayout(value) {
+    positions = new Map();
+    if (!Array.isArray(value)) return;
+    for (const entry of value) {
+      if (!entry || !entry.id) continue;
+      const layout = {};
+      for (const key of layoutkeys) if (entry[key] !== undefined) layout[key] = entry[key];
+      positions.set(entry.id, layout);
+    }
+  }
+  function savelayout() {
+    const entries = list.map(folder => {
+      const entry = {id: folder.id};
+      for (const key of layoutkeys) if (folder[key] !== undefined) entry[key] = folder[key];
+      return entry;
+    });
+    readlayout(entries);
+    layoutstore.set(entries);
+  }
+  function applylayout() {
+    let changed = false;
+    for (const folder of list) {
+      const layout = positions.get(folder.id);
+      if (!layout) continue;
+      for (const key of Object.keys(layout)) {
+        if (tum.storage.equal(folder[key], layout[key])) continue;
+        folder[key] = layout[key];
+        changed = true;
+      }
+    }
+    return changed;
+  }
   function persist() {tum.storage.set(list)}
+  function persiststructure() {
+    persist();
+    savelayout();
+  }
+
+  /*//////////////////////////////////////////////////////////////////////*/
+
+  const indexes = new WeakMap();
+  function indexmembers(members) {
+    let index = indexes.get(members);
+    if (index) return index;
+    index = {handles: new Map(), ids: new Map()};
+    function track(map, key, position) {
+      const positions = map.get(key);
+      if (positions) positions.push(position);
+      else map.set(key, [position]);
+    }
+    for (let i = 0; i < members.length; i++) {
+      const member = members[i];
+      track(index.handles, member.handle.toLowerCase(), i);
+      if (member.userid) track(index.ids, String(member.userid), i);
+    }
+    indexes.set(members, index);
+    return index;
+  }
+  function memberships(handle, userid) {
+    const key = (handle || "").toLowerCase();
+    const found = [];
+    for (const folder of list) {
+      const members = folder.members;
+      if (!members || !members.length) continue;
+      const index = indexmembers(members);
+      const positions = index.handles.get(key);
+      if (!userid) {
+        if (positions) for (const position of positions) found.push({folder, member: members[position], position});
+        continue;
+      }
+      const byid = index.ids.get(String(userid));
+      if (byid) for (const position of byid) found.push({folder, member: members[position], position});
+      if (positions) for (const position of positions) {
+        if (!members[position].userid) found.push({folder, member: members[position], position});
+      }
+    }
+    return found;
+  }
+  function matches(handle, userid) {
+    return memberships(handle, userid).map(item => item.member);
+  }
+
+  function reusemembers(before, after) {
+    if (before === after || !Array.isArray(before) || !Array.isArray(after)) return after;
+    let updated = before.length !== after.length;
+    const next = after.map((member, position) => {
+      let previous = before[position];
+      if (!previous || member.handle !== previous.handle) {
+        updated = true;
+        const positions = indexmembers(before).handles.get(member.handle.toLowerCase());
+        if (!positions || positions.length !== 1) return member;
+        previous = before[positions[0]];
+      }
+      if (tum.storage.equal(previous, member)) return previous;
+      updated = true;
+      return member;
+    });
+    return updated ? next : before;
+  }
 
   function makefolder(partial, ids) {
     partial = partial || {};
@@ -73,9 +183,11 @@
       members: []
     };
     ids.add(folder.id);
-    for (const member of (Array.isArray(partial.members) ? partial.members : [])) {
+    const members = Array.isArray(partial.members) ? partial.members : [];
+    for (let i = members.length - 1; i >= 0; i--) {
+      const member = members[i];
       if (!member || !member.handle) continue;
-      folder.members.unshift(mergedmember(null, member));
+      folder.members.push(mergedmember(null, member));
     }
     return folder;
   }
@@ -100,18 +212,34 @@
     const version = ++loadversion;
     let resolveload;
     loadready = new Promise(res => {resolveload = res});
-    const v = await tum.storage.get();
+    const [v, layout] = await Promise.all([tum.storage.get(), layoutstore.get()]);
     if (version !== loadversion) {resolveload(); return}
     list = Array.isArray(v) ? v : [];
     migratepositions();
+    readlayout(layout);
+    applylayout();
     resolveready();
     resolveload();
     emit();
   }
   load();
 
+  layoutstore.subscribe(value => {
+    readlayout(value);
+    if (applylayout()) emit();
+  });
   tum.storage.subscribe(v => {
-    list = Array.isArray(v) ? v : [];
+    const previous = new Map(list.map(folder => [folder.id, folder]));
+    const incoming = Array.isArray(v) ? v : [];
+    const next = incoming.map(folder => {
+      const old = previous.get(folder.id);
+      const current = {...folder, ...positions.get(folder.id)};
+      if (!old) return current;
+      current.members = reusemembers(old.members, folder.members);
+      return tum.storage.equal(old, current) ? old : current;
+    });
+    if (next.length === list.length && next.every((folder, i) => folder === list[i])) return;
+    list = next;
     emit();
   });
 
@@ -170,16 +298,72 @@
     return entry;
   }
 
+  /*//////////////////////////////////////////////////////////////////////*/
+
+  function prependmembers(folder, users) {
+    const existing = folder.members || [];
+    const additions = new Map();
+    let added = 0;
+    for (const user of users) {
+      const key = (user && user.handle || "").toLowerCase();
+      if (!key) continue;
+      let previous = additions.get(key);
+      if (!previous) {
+        const positions = indexmembers(existing).handles.get(key);
+        if (positions) previous = existing[positions[0]];
+      }
+      additions.delete(key);
+      additions.set(key, mergedmember(previous, user));
+      added++;
+    }
+    if (added) {
+      const remaining = existing.filter(member => !additions.has(member.handle.toLowerCase()));
+      folder.members = [...additions.values()].reverse().concat(remaining);
+    }
+    return added;
+  }
+  function removeentries(entries) {
+    const handles = new Map();
+    for (const item of entries || []) if (item && item.source && item.source.type === "folder" && item.data && item.data.handle) {
+      const values = handles.get(item.source.id) || new Set();
+      values.add(item.data.handle.toLowerCase());
+      handles.set(item.source.id, values);
+    }
+    let changed = false;
+    for (const folder of list) {
+      const keys = handles.get(folder.id);
+      if (!keys || !Array.isArray(folder.members)) continue;
+      const next = folder.members.filter(member => !keys.has(member.handle.toLowerCase()));
+      if (next.length !== folder.members.length) {folder.members = next; changed = true}
+    }
+    return changed;
+  }
+
+  /*//////////////////////////////////////////////////////////////////////*/
+
   window.tum.folders = {
-    ACTIONS, COLORS,
+    ACTIONS, COLORS, matches, memberships,
     ready,
     whenready: () => loadready,
     list: () => list.slice(),
     get: id => list.find(f => f.id === id),
+    restore(folders) {
+      const layoutonly = list.length === folders.length && list.every((old, index) => {
+        const folder = folders[index];
+        if (old === folder) return true;
+        const keys = new Set([...Object.keys(old), ...Object.keys(folder)]);
+        for (const key of keys) if (!layoutkeys.includes(key) && !tum.storage.equal(old[key], folder[key])) return false;
+        return true;
+      });
+      list = folders.slice();
+      if (layoutonly) savelayout();
+      else persiststructure();
+      emit();
+    },
     create(partial) {
       const folder = makefolder(partial, new Set(list.map(item => item.id)));
       list.push(folder);
-      persist();
+      persiststructure();
       emit();
       return folder;
     },
@@ -194,44 +378,44 @@
         added.push(folder);
       }
       list = next;
-      persist();
+      persiststructure();
       emit();
       return added;
     },
     update(id, patch, silent) {
       const f = list.find(x => x.id === id);
       if (!f) return null;
-      if (!patch || !Object.keys(patch).some(key => f[key] !== patch[key])) return f;
+      if (!patch) return f;
+      if (Array.isArray(patch.members)) patch = {...patch, members: reusemembers(f.members, patch.members)};
+      const keys = Object.keys(patch).filter(key => f[key] !== patch[key]);
+      if (!keys.length) return f;
       Object.assign(f, patch);
-      persist();
-      if (!silent) emit();
+      if (keys.some(key => layoutkeys.includes(key))) savelayout();
+      if (keys.some(key => !layoutkeys.includes(key))) persist();
+      emit(silent);
       return f;
     },
     move(id, x, y) {
       const f = list.find(x2 => x2.id === id);
       if (!f) return;
       f.x = x; f.y = y;
-      persist();
+      savelayout();
       emit();
     },
     bulkmove(moves) {
       for (const m of moves) {const f = list.find(x => x.id === m.id); if (f) {f.x = m.x; f.y = m.y}}
-      persist();
+      savelayout();
+      emit(true);
     },
     remove(id) {
       list = list.filter(f => f.id !== id);
-      persist();
+      persiststructure();
       emit();
     },
 
     addmember(id, user) {
       const f = list.find(x => x.id === id);
-      if (!f) return null;
-      if (!Array.isArray(f.members)) f.members = [];
-      const key = (user.handle || "").toLowerCase();
-      const existing = f.members.find(m => m.handle.toLowerCase() === key);
-      f.members = f.members.filter(m => m.handle.toLowerCase() !== key);
-      f.members.unshift(mergedmember(existing, user));
+      if (!f || !prependmembers(f, [user])) return null;
       persist();
       emit();
       if (!f.members[0].userid && tum.accountdata) tum.accountdata.enrich(f.members[0].handle);
@@ -240,16 +424,7 @@
     addmembers(id, users) {
       const f = list.find(x => x.id === id);
       if (!f || !Array.isArray(users) || !users.length) return 0;
-      if (!Array.isArray(f.members)) f.members = [];
-      let added = 0;
-      for (const user of users) {
-        const key = (user && user.handle || "").toLowerCase();
-        if (!key) continue;
-        const existing = f.members.find(m => m.handle.toLowerCase() === key);
-        f.members = f.members.filter(m => m.handle.toLowerCase() !== key);
-        f.members.unshift(mergedmember(existing, user));
-        added++;
-      }
+      const added = prependmembers(f, users);
       if (!added) return 0;
       persist();
       emit();
@@ -258,35 +433,17 @@
     movegroupmembers(id, entries) {
       const target = list.find(folder => folder.id === id);
       if (!target || !Array.isArray(entries)) return 0;
-      if (!Array.isArray(target.members)) target.members = [];
       const moving = entries.filter(item => item && item.data && item.data.handle
         && !(item.source && item.source.type === "folder" && item.source.id === id));
-      for (const item of moving) {
-        const key = item.data.handle.toLowerCase();
-        const existing = target.members.find(member => member.handle.toLowerCase() === key);
-        for (const folder of list) if (folder.id !== id && item.source && item.source.type === "folder" && folder.id === item.source.id) {
-          folder.members = (folder.members || []).filter(member => member.handle.toLowerCase() !== key);
-        }
-        target.members = target.members.filter(member => member.handle.toLowerCase() !== key);
-        target.members.unshift(mergedmember(existing, item.data));
-      }
-      if (moving.length) {persist(); emit()}
+      if (!moving.length) return 0;
+      prependmembers(target, moving.map(item => item.data));
+      removeentries(moving);
+      persist();
+      emit();
       return moving.length;
     },
     removegroupmembers(entries) {
-      const handles = new Map();
-      for (const item of entries || []) if (item && item.source && item.source.type === "folder" && item.data && item.data.handle) {
-        const values = handles.get(item.source.id) || new Set();
-        values.add(item.data.handle.toLowerCase());
-        handles.set(item.source.id, values);
-      }
-      let changed = false;
-      for (const [id, keys] of handles) {
-        const folder = list.find(item => item.id === id);
-        if (!folder || !Array.isArray(folder.members)) continue;
-        const next = folder.members.filter(member => !keys.has(member.handle.toLowerCase()));
-        if (next.length !== folder.members.length) {folder.members = next; changed = true}
-      }
+      const changed = removeentries(entries);
       if (changed) {persist(); emit()}
       return changed;
     },
@@ -302,26 +459,31 @@
     setmemberreason(id, handle, reason, sourceurl) {
       const f = list.find(x => x.id === id);
       if (!f || !Array.isArray(f.members)) return;
-      const m = f.members.find(m => m.handle.toLowerCase() === (handle || "").toLowerCase());
-      if (!m) return;
-      m.reason = reason;
-      if (sourceurl !== undefined) m.sourceurl = sourceurl;
+      const position = f.members.findIndex(m => m.handle.toLowerCase() === (handle || "").toLowerCase());
+      if (position < 0) return;
+      const old = f.members[position];
+      if (old.reason === reason && (sourceurl === undefined || old.sourceurl === sourceurl)) return;
+      const member = {...old, reason};
+      if (sourceurl !== undefined) member.sourceurl = sourceurl;
+      f.members = f.members.slice();
+      f.members[position] = member;
       persist();
       emit();
     },
     refreshmember(handle, user) {
-      const key = (handle || "").toLowerCase();
-      let changed = false;
-      for (const f of list) if (Array.isArray(f.members)) {
-        f.members = f.members.map(m => {
-          const sameid = user.userid && m.userid && String(user.userid) === String(m.userid);
-          if (!sameid && m.handle.toLowerCase() !== key) return m;
-          changed = true;
-          return mergedmember(m, user);
-        });
+      const found = memberships(handle, user.userid);
+      const changed = new Set();
+      for (const {folder, member, position} of found) {
+        const refreshed = mergedmember(member, user);
+        if (tum.storage.equal(member, refreshed)) continue;
+        if (!changed.has(folder)) {
+          changed.add(folder);
+          folder.members = folder.members.slice();
+        }
+        folder.members[position] = refreshed;
       }
-      if (changed) {persist(); emit()}
-      return changed;
+      if (changed.size) {persist(); emit()}
+      return found.length > 0;
     },
     subscribe: cb => {listeners.add(cb); return () => listeners.delete(cb)}
   };
