@@ -3,128 +3,89 @@
   const scope = O.scope;
   with (scope) {
   const transparentavatar = "data:image/gif;base64,R0lGODlhAQABAAD/ACwAAAAAAQABAAACADs=";
-  const pendingfolderimages = new Set();
-  const queuedfolderimages = [];
+  const visibleimages = new Set();
+  const spareavatars = new Map();
   const folderimageconcurrency = 6;
-  const folderimagedelay = 40;
   let activefolderimages = 0;
-  let folderimageloadtimer = 0;
-  let nextfolderimageload = 0;
+  let imageframe = 0;
   const folderimageobserver = new IntersectionObserver(entries => {
     for (const entry of entries) {
       const image = entry.target;
-      if (entry.isIntersecting && folderimageinview(image) && root && root.classList.contains("tumactive")) loadfolderimage(image);
+      if (image.isConnected && image.dataset.tumlazy && entry.intersectionRatio > 0) visibleimages.add(image);
+      else visibleimages.delete(image);
     }
-  });
+    loadvisiblefolderimages();
+  }, {threshold: [0, 0.001]});
 
-  function pumpfolderimages() {
-    if (Date.now() < nextfolderimageload) {
-      if (!folderimageloadtimer && queuedfolderimages.length) {
-        folderimageloadtimer = setTimeout(() => {
-          folderimageloadtimer = 0;
-          pumpfolderimages();
-        }, nextfolderimageload - Date.now());
-      }
-      return;
-    }
-    while (activefolderimages < folderimageconcurrency && queuedfolderimages.length) {
-      const image = queuedfolderimages.shift();
-      image.dataset.tumqueued = "";
-      if (!image.isConnected) {
-        pendingfolderimages.delete(image);
-        continue;
-      }
-      const source = image.dataset.tumlazy;
-      if (!source) {
-        pendingfolderimages.delete(image);
-        continue;
-      }
-      if (!folderimageinview(image) || !root || !root.classList.contains("tumactive")) {
-        folderimageobserver.observe(image);
-        continue;
-      }
-      activefolderimages++;
-      nextfolderimageload = Date.now() + folderimagedelay;
-      image.removeAttribute("data-tumlazy");
-      image.dataset.tumloadedurl = source;
-      image.loading = "eager";
-      const finish = () => {
-        activefolderimages = Math.max(0, activefolderimages - 1);
-        pendingfolderimages.delete(image);
-        pumpfolderimages();
-      };
-      image.addEventListener("load", finish, {once: true});
-      image.addEventListener("error", finish, {once: true});
-      image.src = source;
-      if (queuedfolderimages.length && activefolderimages < folderimageconcurrency) {
-        folderimageloadtimer = setTimeout(() => {
-          folderimageloadtimer = 0;
-          pumpfolderimages();
-        }, folderimagedelay);
-        break;
-      }
-    }
+  function loadvisiblefolderimages() {
+    if (imageframe || !visibleimages.size || activefolderimages >= folderimageconcurrency) return;
+    if (document.hidden || !root || !root.classList.contains("tumactive")) return;
+    imageframe = requestAnimationFrame(pumpfolderimages);
   }
 
-  function loadfolderimage(image) {
-    if (!image.isConnected) {
+  function pumpfolderimages() {
+    imageframe = 0;
+    if (document.hidden || !root || !root.classList.contains("tumactive")) return;
+    let started = 0;
+    for (const image of visibleimages) {
+      if (started >= 2 || activefolderimages >= folderimageconcurrency) break;
+      visibleimages.delete(image);
       folderimageobserver.unobserve(image);
-      pendingfolderimages.delete(image);
-      return;
+      const source = image.dataset.tumlazy;
+      if (!image.isConnected || !source) continue;
+      const spare = image.parentElement.classList.contains("tumavatarwrap") && spareavatars.get(source);
+      if (spare) {
+        spareavatars.delete(source);
+        spare.className = image.className;
+        image.replaceWith(spare);
+        continue;
+      }
+      delete image.dataset.tumlazy;
+      if (source === defaultavatarimage) {
+        image.src = source;
+        continue;
+      }
+      started++;
+      activefolderimages++;
+      const finish = () => {
+        clearTimeout(timer);
+        image.removeEventListener("load", finish);
+        image.removeEventListener("error", finish);
+        activefolderimages--;
+        loadvisiblefolderimages();
+      };
+      const timer = setTimeout(finish, 15000);
+      image.addEventListener("load", finish);
+      image.addEventListener("error", finish);
+      image.src = source;
     }
-    if (!image.dataset.tumlazy || image.dataset.tumqueued) return;
-    image.dataset.tumqueued = "true";
-    queuedfolderimages.push(image);
-    folderimageobserver.unobserve(image);
-    pumpfolderimages();
+    loadvisiblefolderimages();
   }
 
   function observefolderimages(container) {
     for (const image of container.querySelectorAll("img[data-tumlazy]")) {
-      if (pendingfolderimages.has(image)) continue;
-      image.loading = "lazy";
+      if (!image.hasAttribute("src")) image.src = transparentavatar;
       image.decoding = "async";
-      pendingfolderimages.add(image);
       folderimageobserver.observe(image);
     }
   }
 
-  function folderimageinview(image) {
-    const rect = image.getBoundingClientRect();
-    let left = 0, top = 0, right = window.innerWidth, bottom = window.innerHeight;
-    if (!rect.width || !rect.height || rect.right <= left || rect.bottom <= top || rect.left >= right || rect.top >= bottom) return false;
-    for (let node = image.parentElement; node; node = node.parentElement) {
-      const style = getComputedStyle(node);
-      if (style.display === "none" || style.visibility === "hidden") return false;
-      if (style.overflowX !== "visible") {
-        const bounds = node.getBoundingClientRect();
-        left = Math.max(left, bounds.left);
-        right = Math.min(right, bounds.right);
-      }
-      if (style.overflowY !== "visible") {
-        const bounds = node.getBoundingClientRect();
-        top = Math.max(top, bounds.top);
-        bottom = Math.min(bottom, bounds.bottom);
-      }
-      if (node === root) break;
-    }
-    return rect.right > left && rect.left < right && rect.bottom > top && rect.top < bottom;
-  }
-
-  function loadvisiblefolderimages() {
-    if (!root || !root.classList.contains("tumactive")) return;
-    for (const image of [...pendingfolderimages]) {
-      if (!image.isConnected) {
+  function releasefolderimages(container) {
+    for (const image of container.querySelectorAll("img")) {
+      if (image.dataset.tumlazy) {
+        visibleimages.delete(image);
         folderimageobserver.unobserve(image);
-        pendingfolderimages.delete(image);
+      } else if (image.dataset.tumloadedurl && image.complete && image.naturalWidth && image.src !== defaultavatarimage) {
+        image.remove();
+        spareavatars.set(image.dataset.tumloadedurl, image);
+        if (spareavatars.size > 128) spareavatars.delete(spareavatars.keys().next().value);
       }
     }
-    for (const image of [...pendingfolderimages]) if (folderimageinview(image)) loadfolderimage(image);
   }
 
-  document.addEventListener("visibilitychange", () => {
-    if (!document.hidden) loadvisiblefolderimages();
-  });
+  document.addEventListener("visibilitychange", loadvisiblefolderimages);
+
+  /*//////////////////////////////////////////////////////////////////////*/
 
   function memberhasbadge(member, type) {
     const badges = Array.isArray(member.badges) ? member.badges : [];
@@ -146,15 +107,18 @@
     return badges.includes(type);
   }
   function normalizedsort(f) {return SORTMODES.includes(f.sort) ? f.sort : "new"}
+  let nameorder;
   function sortedmembers(f) {
     let members = Array.isArray(f.members) ? f.members.slice() : [];
     const sort = normalizedsort(f);
-    if (sort === "az") members.sort((a, b) => (a.displayname || a.handle).localeCompare(b.displayname || b.handle));
-    else if (sort === "za") members.sort((a, b) => (b.displayname || b.handle).localeCompare(a.displayname || a.handle));
-    else if (sort === "old") members.reverse();
-    const badgefilters = new Set((Array.isArray(f.badgefilters) ? f.badgefilters : [])
-      .filter(type => badgefilteroptions.some(option => option.value === type)));
-    if (badgefilters.size) members = members.filter(member => [...badgefilters].some(type => memberhasbadge(member, type)));
+    const filters = (Array.isArray(f.badgefilters) ? f.badgefilters : [])
+      .filter(type => badgefilteroptions.some(option => option.value === type));
+    if (filters.length) members = members.filter(member => filters.some(type => memberhasbadge(member, type)));
+    if (sort === "az" || sort === "za") {
+      nameorder ||= new Intl.Collator();
+      const direction = sort === "az" ? 1 : -1;
+      members.sort((a, b) => direction * nameorder.compare(a.displayname || a.handle, b.displayname || b.handle));
+    } else if (sort === "old") members.reverse();
     return members;
   }
 
@@ -196,23 +160,21 @@
     const button = folderfilterbutton(activefolderfilters);
     if (!folder || !foldernode || !button) {closefolderfilters(); return}
     const menu = els.folderfilters;
-    let focus = null;
-    if (menu.contains(shadow.activeElement)) {
-      const active = shadow.activeElement.closest(".tumfolderfilteroption");
-      if (active) focus = {type: active.dataset.sort ? "sort" : "badge", value: active.dataset.sort || active.dataset.badge};
-    }
     const selectedsort = normalizedsort(folder);
     const selectedbadges = new Set(Array.isArray(folder.badgefilters) ? folder.badgefilters : []);
-    const sortrows = sortoptions.map(option => `<button type="button" class="tumfolderfilteroption tumfoldersortoption" data-sort="${option.value}" aria-pressed="${selectedsort === option.value}"><span class="tumfolderchoicebox">${ICONS.check}</span><span>${T(option.labelkey)}</span></button>`).join("");
-    const badgerows = badgefilteroptions.map(option => `<button type="button" class="tumfolderfilteroption tumfolderbadgeoption" data-badge="${option.value}" aria-label="${T(option.labelkey)}" aria-pressed="${selectedbadges.has(option.value)}"><span class="tumfolderchoicebox">${ICONS.check}</span><span class="tumfolderbadgeicon" aria-hidden="true">${option.value === "affiliated" ? `<img src="${DEFAULT_AVATAR}" alt="">` : option.value === "translatorunbadged" ? badgeshtml(["translator"], {translatortype: "regular"}) : badgeshtml([option.value])}</span></button>`).join("");
-    menu.innerHTML = `<div class="tumfolderfiltercolumn"><div class="tumfolderfilteroptions" role="group" aria-label="${T("folder.filter.sortgroup")}">${sortrows}</div></div><div class="tumfolderfiltercolumn"><div class="tumfolderfilteroptions tumfolderfilterbadges" role="group" aria-label="${T("folder.filter.badgegroup")}">${badgerows}</div></div>`;
+    if (!menu.firstElementChild) {
+      const sortrows = sortoptions.map(option => `<button type="button" class="tumfolderfilteroption tumfoldersortoption" data-sort="${option.value}" aria-pressed="${selectedsort === option.value}"><span class="tumfolderchoicebox">${ICONS.check}</span><span>${T(option.labelkey)}</span></button>`).join("");
+      const badgerows = badgefilteroptions.map(option => `<button type="button" class="tumfolderfilteroption tumfolderbadgeoption" data-badge="${option.value}" aria-label="${T(option.labelkey)}" aria-pressed="${selectedbadges.has(option.value)}"><span class="tumfolderchoicebox">${ICONS.check}</span><span class="tumfolderbadgeicon" aria-hidden="true">${option.value === "affiliated" ? `<img src="${defaultavatarimage}" alt="">` : option.value === "translatorunbadged" ? badgeshtml(["translator"], {translatortype: "regular"}) : badgeshtml([option.value])}</span></button>`).join("");
+      menu.innerHTML = `<div class="tumfolderfiltercolumn"><div class="tumfolderfilteroptions" role="group" aria-label="${T("folder.filter.sortgroup")}">${sortrows}</div></div><div class="tumfolderfiltercolumn"><div class="tumfolderfilteroptions tumfolderfilterbadges" role="group" aria-label="${T("folder.filter.badgegroup")}">${badgerows}</div></div>`;
+    } else {
+      for (const option of menu.querySelectorAll(".tumfolderfilteroption")) {
+        const selected = option.dataset.sort ? option.dataset.sort === selectedsort : selectedbadges.has(option.dataset.badge);
+        option.setAttribute("aria-pressed", String(selected));
+      }
+    }
     menu.hidden = false;
     button.setAttribute("aria-expanded", "true");
     positionfolderfilters(foldernode);
-    if (focus) {
-      const option = [...menu.querySelectorAll(".tumfolderfilteroption")].find(item => item.dataset[focus.type] === focus.value);
-      if (option) option.focus({preventScroll: true});
-    }
   }
   function ensurefolderfilters() {
     if (els.folderfilters) return els.folderfilters;
@@ -250,15 +212,7 @@
     refreshfolderfilters();
   }
 
-  function buildfoldernode(f) {
-    const allmembers = Array.isArray(f.members) ? f.members : [];
-    const members = sortedmembers(f);
-    const node = el("div", "tumfolder");
-    if (f.description) node.classList.add("tumfolderhasdesc");
-    node.style.setProperty("--tumcolor", f.color);
-    const fg = readablefg(f.color);
-    node.style.setProperty("--tumheaderfg", fg);
-    node.style.setProperty("--tumheaderbtnbg", fg === "#000" ? "rgba(255,255,255,0.45)" : "rgba(0,0,0,0.25)");
+  function sizefolder(node, f) {
     const scalex = Math.min(2, Math.max(0.5, Number(f.scalex) || 1));
     const scaley = Math.min(2, Math.max(0.5, Number(f.scaley) || 1));
     const uiscale = Math.max(0.75, Math.min(1.25, Math.sqrt(scalex * scaley)));
@@ -268,13 +222,25 @@
     node.style.top = (f.y || 0) + "px";
     node.style.width = (200 * scalex) + "px";
     node.style.height = (288 * scaley) + "px";
-    node.dataset.id = f.id;
-    node.innerHTML = `
-      <div class="tumfolderhead">
+  }
+
+  function updatefolderhead(node, f) {
+    const icon = f.icon ? iconhtml(f.icon, true) : "";
+    const signature = rendersignature([f.name, f.description, f.action, f.color, icon]);
+    if (signature === node.tumheading) return;
+    node.tumheading = signature;
+    node.classList.toggle("tumfolderhasdesc", !!f.description);
+    node.style.setProperty("--tumcolor", f.color);
+    const fg = readablefg(f.color);
+    node.style.setProperty("--tumheaderfg", fg);
+    node.style.setProperty("--tumheaderbtnbg", fg === "#000" ? "rgba(255,255,255,0.45)" : "rgba(0,0,0,0.25)");
+    const head = node.querySelector(".tumfolderhead");
+    releasefolderimages(head);
+    head.innerHTML = `
         <div class="tumfoldertitle">
           <div class="tumfoldericoncol">
-            ${f.icon ? `<span class="tumfolderactionicon">${iconhtml(f.icon, true)}</span>` : ""}
-            <span class="tumfoldercount">${splitcount(members.length)}</span>
+            ${f.icon ? `<span class="tumfolderactionicon">${icon}</span>` : ""}
+            <span class="tumfoldercount"></span>
           </div>
           <div class="tumfoldertitlelines">
             <div class="tumfoldertoprow">
@@ -284,15 +250,111 @@
           </div>
         </div>
         <div class="tumfolderheadbtns">
-          ${f.action ? `<span class="tumfolderaction" aria-label="${escapehtml(T("action.label." + f.action))}">${ICONS[f.action]}</span>` : ""}
+          ${f.action ? `<span class="tumfolderaction">${ICONS[f.action]}</span>` : ""}
         </div>
-      </div>
+    `;
+    if (f.action) head.querySelector(".tumfolderaction").setAttribute("aria-description", T("action.label." + f.action));
+    node.tumcount = head.querySelector(".tumfoldercount");
+    node.tumcount.innerHTML = splitcount(node.tumtotal || 0);
+    observefolderimages(head);
+    schedulemarquees([head]);
+  }
+
+  function bindfolderlist(node, list) {
+    const source = {type: "folder", id: node.dataset.id};
+    const foldercount = Math.max(1, tum.folders.list().length);
+    const memberpage = Math.max(1, Math.min(memberpagecap, Math.floor(360 / foldercount)));
+    const pagesize = () => Math.max(memberpage, showncap.get(source.id) || 0);
+    let shown = pagesize(), query = "", members = [];
+    const matchesquery = member => [
+      member.displayname, member.handle, member.reason, member.unfindable ? T("user.unfindable") : ""
+    ].join(" ").toLowerCase().includes(query);
+
+    function renderrows() {
+      const filtered = query ? members.filter(matchesquery) : members;
+      const rows = new Map();
+      for (const row of list.children) if (row.tummember) rows.set(row.dataset.handle, row);
+      const added = [];
+      const visible = filtered.slice(0, shown).map(member => {
+        const row = rows.get(member.handle);
+        if (row && tum.storage.equal(row.tummember, member)) {
+          rows.delete(member.handle);
+          return row;
+        }
+        const fresh = buildmemberrow(source, member);
+        added.push(fresh);
+        return fresh;
+      });
+      if (!filtered.length) {
+        const empty = query ? "folder.search.empty" : node.tummembers.length ? "folder.filter.empty" : "folder.empty";
+        visible.push(el("div", "tumfolderempty", T(empty)));
+      } else if (filtered.length > shown) {
+        const more = el("div", "tumfoldermore", T("folder.more", filtered.length - shown));
+        more.addEventListener("click", event => {
+          event.stopPropagation();
+          shown = Math.min(filtered.length, shown + memberpage);
+          if (!query) showncap.set(source.id, shown);
+          renderrows();
+        });
+        visible.push(more);
+      }
+      syncchildren(list, visible);
+      if (added.length) {
+        schedulemarquees(added);
+        if (state.selection && state.selection.size && node.isConnected) syncselection();
+      }
+    }
+
+    node.tumupdatelist = folder => {
+      const filter = rendersignature([normalizedsort(folder), folder.badgefilters]);
+      if (node.tumfilter === filter && node.tummembers === folder.members) return;
+      node.tumfilter = filter;
+      node.tummembers = folder.members || [];
+      members = sortedmembers(folder);
+      if (node.tumtotal !== members.length) {
+        node.tumtotal = members.length;
+        node.tumcount.innerHTML = splitcount(members.length);
+      }
+      node.querySelector(".tumfoldersort").textContent = T(SORTLABEL[normalizedsort(folder)] || SORTLABEL.added);
+      renderrows();
+    };
+    node._tumfiltermembers = value => {
+      query = (value || "").trim().toLowerCase();
+      shown = query ? memberpage : pagesize();
+      list.scrollTop = 0;
+      renderrows();
+    };
+  }
+
+  function updatefoldernode(node, folder, force) {
+    const layout = rendersignature([folder.x, folder.y, folder.scalex, folder.scaley]);
+    if (force || node.tumlayout !== layout) {
+      node.tumlayout = layout;
+      sizefolder(node, folder);
+    }
+    updatefolderhead(node, folder);
+    node.tumupdatelist(folder);
+    const dragging = !!state.drag;
+    if (dragging !== !!node.tumdrag) {
+      node.tumdrag = dragging;
+      const source = {type: "folder", id: folder.id};
+      for (const row of node.querySelectorAll(".tumfoldermember")) {
+        row.style.visibility = isdragged(source, row.dataset.handle) ? "hidden" : "";
+      }
+    }
+  }
+
+  function buildfoldernode(id) {
+    const node = el("div", "tumfolder");
+    node.dataset.id = id;
+    node.innerHTML = `
+      <div class="tumfolderhead"></div>
       <div class="tumfoldertools">
         <div class="tumfoldersearchwrap">
           <input class="tumfoldersearch" placeholder="${T("folder.search")}">
           <button type="button" class="tumfolderclear" aria-label="${T("folder.filter.clear")}" hidden>${ICONS.close}</button>
         </div>
-        <button type="button" class="tumfoldersort" aria-label="${T("folder.filter.label")}" aria-haspopup="true" aria-expanded="false">${T(SORTLABEL[normalizedsort(f)] || SORTLABEL.added)}</button>
+        <button type="button" class="tumfoldersort" aria-label="${T("folder.filter.label")}" aria-haspopup="true" aria-expanded="false"></button>
       </div>
       <div class="tumfolderlist"></div>
       <div class="tumfolderresize tumfolderresizew" data-edge="w"></div>
@@ -304,58 +366,15 @@
       <div class="tumfolderresize tumfolderresizesw" data-edge="sw"></div>
       <div class="tumfolderresize tumfolderresizese" data-edge="se"></div>
     `;
-    observefolderimages(node);
     const list = node.querySelector(".tumfolderlist");
-    if (!members.length) {
-      list.appendChild(el("div", "tumfolderempty", allmembers.length ? T("folder.filter.empty") : T("folder.empty")));
-    } else {
-      const src = {type: "folder", id: f.id};
-      const foldercount = tum.folders.list().length;
-      const memberpage = Math.max(1, Math.min(memberpagecap, Math.floor(360 / Math.max(1, foldercount))));
-      let shown = Math.min(members.length, Math.max(memberpage, showncap.get(f.id) || 0));
-      let query = "";
-      const matchesquery = member => [
-        member.displayname,
-        member.handle,
-        member.reason,
-        member.unfindable ? T("user.unfindable") : ""
-      ].join(" ").toLowerCase().includes(query);
-      const renderrows = () => {
-        const filtered = query ? members.filter(matchesquery) : members;
-        const visible = filtered.slice(0, shown);
-        list.replaceChildren(...visible.map(member => buildmemberrow(src, member)));
-        if (query && !filtered.length) {
-          list.appendChild(el("div", "tumfolderempty", T("folder.search.empty")));
-          if (root && root.classList.contains("tumactive")) loadvisiblefolderimages();
-          return;
-        }
-        if (filtered.length > shown) {
-          const more = el("div", "tumfoldermore", T("folder.more", filtered.length - shown));
-          more.addEventListener("click", event => {
-            event.stopPropagation();
-            shown = Math.min(filtered.length, shown + memberpage);
-            if (!query) showncap.set(f.id, shown);
-            renderrows();
-          });
-          list.appendChild(more);
-        }
-        if (root && root.classList.contains("tumactive")) loadvisiblefolderimages();
-      };
-      node._tumfiltermembers = value => {
-        query = (value || "").trim().toLowerCase();
-        shown = query ? memberpage : Math.min(members.length, Math.max(memberpage, showncap.get(f.id) || 0));
-        list.scrollTop = 0;
-        renderrows();
-      };
-      renderrows();
-    }
-    O.attachfolderresize(node, f);
-    O.attachfolderdrag(node, f);
+    bindfolderlist(node, list);
+    O.attachfolderresize(node);
+    O.attachfolderdrag(node);
     const sortbutton = node.querySelector(".tumfoldersort");
     sortbutton.addEventListener("pointerdown", e => e.stopPropagation());
     sortbutton.addEventListener("click", e => {
       e.stopPropagation();
-      openfolderfilters(f.id);
+      openfolderfilters(node.dataset.id);
     });
     const search = node.querySelector(".tumfoldersearch");
     const clearsearch = node.querySelector(".tumfolderclear");
@@ -468,6 +487,7 @@
 
   function buildmemberrow(source, m) {
     const row = el("div", "tumfoldermember");
+    row.tummember = m;
     row.dataset.handle = m.handle;
     row.dataset.folderid = source.id;
     const avatarwrap = "tumfoldermemberavatarwrap";
@@ -490,7 +510,7 @@
     wireuserhover(row, m);
     wireaffiliatebadges(row);
     hidebrokenavatar(row, m);
-    wireavatar(row.querySelector(".tumfoldermemberavatar"), source, m);
+    wireavatar(row.querySelector(".tumavatarwrap"), source, m);
     wireavatarrefresh(row, m);
     observefolderimages(row);
     if (m.reason) row.querySelector(".tumreasonbadge").addEventListener("click", e => {
@@ -532,7 +552,7 @@
     wireuserhover(chip, u);
     wireaffiliatebadges(chip);
     hidebrokenavatar(chip, u);
-    wireavatar(chip.querySelector(".tumloosechipavatar"), {type: "unsorted"}, u);
+    wireavatar(chip.querySelector(".tumavatarwrap"), {type: "unsorted"}, u);
     wireavatarrefresh(chip, u);
     observefolderimages(chip);
     if (u.reason) chip.querySelector(".tumreasonbadge").addEventListener("click", e => {
@@ -557,11 +577,12 @@
       img.dataset.tumloadedurl = avatar;
       const wrap = img.closest(".tumavatarwrap");
       if (wrap && user.avatarstale && !isdefault) wrap.classList.add("tumavatarstale");
-      img.addEventListener("error", () => {
-        if (img.dataset.tumloadedurl === defaultavatarimage || isdefault) return;
-        if (wrap) wrap.classList.add("tumavatarstale");
-      }, {once: true});
+      if (!isdefault) img.addEventListener("error", markstaleavatar, {once: true});
     }
+  }
+  function markstaleavatar(event) {
+    const wrap = event.target.closest(".tumavatarwrap");
+    if (wrap) wrap.classList.add("tumavatarstale");
   }
   function wireavatarrefresh(container, user) {
     const button = container.querySelector(".tumavatarrefresh");
@@ -591,14 +612,19 @@
     }
   }
 
+  let countformat, dateformat;
   function formatusercount(value) {
     const n = Number(value);
-    return Number.isFinite(n) ? n.toLocaleString("en-US") : String(value);
+    if (!Number.isFinite(n)) return String(value);
+    countformat ||= new Intl.NumberFormat("en-US");
+    return countformat.format(n);
   }
   function formatuserdate(value) {
     const n = Number(value);
     const d = new Date(Number.isFinite(n) ? (n < 100000000000 ? n * 1000 : n) : value);
-    return Number.isNaN(d.getTime()) ? String(value) : d.toLocaleDateString("en-GB", {day: "numeric", month: "long", year: "numeric"});
+    if (Number.isNaN(d.getTime())) return String(value);
+    dateformat ||= new Intl.DateTimeFormat("en-GB", {day: "numeric", month: "long", year: "numeric"});
+    return dateformat.format(d);
   }
   function userhoverperday(user) {
     const value = Number(user.createdat);
@@ -714,6 +740,6 @@
 
   /*//////////////////////////////////////////////////////////////////////*/
 
-  Object.assign(scope, {memberhasbadge, normalizedsort, sortedmembers, closefolderfilters, folderfilterbutton, folderfilternode, positionfolderfilters, refreshfolderfilters, ensurefolderfilters, openfolderfilters, buildfoldernode, navigatepath, openprofile, wireavatar, loadvisiblefolderimages, clearaffiliatetooltip, showaffiliatetooltip, wireaffiliatebadges, buildmemberrow, buildloosechip, hidebrokenavatar, wirecopy, formatusercount, formatuserdate, userhoverperday, appenduserhovertext, appenduserhoverinfo, appenduserhoverrelation, clearuserhover, hideuserhover, placeuserhover, showuserhover, wireuserhover});
+  Object.assign(scope, {memberhasbadge, normalizedsort, sortedmembers, closefolderfilters, folderfilterbutton, folderfilternode, positionfolderfilters, refreshfolderfilters, ensurefolderfilters, openfolderfilters, buildfoldernode, updatefoldernode, navigatepath, openprofile, wireavatar, loadvisiblefolderimages, releasefolderimages, clearaffiliatetooltip, showaffiliatetooltip, wireaffiliatebadges, buildmemberrow, buildloosechip, hidebrokenavatar, wirecopy, formatusercount, formatuserdate, userhoverperday, appenduserhovertext, appenduserhoverinfo, appenduserhoverrelation, clearuserhover, hideuserhover, placeuserhover, showuserhover, wireuserhover});
   }
 })();

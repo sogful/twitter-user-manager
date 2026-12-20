@@ -5,15 +5,6 @@
   function rendersignature(value, extra) {
     try {return JSON.stringify(value) + (extra || "")} catch {return String(Date.now())}
   }
-  function folderrendersignature(value, extra) {
-    return rendersignature([
-      value.id, value.name, value.action, value.color, value.icon, value.sort,
-      value.badgefilters, value.cat, value.description, value.scalex, value.scaley,
-      value.x, value.y, value.twitterlist, value.downloadedlist,
-      value.sharedid, value.sharedkey, value.sharedpublished,
-      (value.members || []).length
-    ], extra);
-  }
   function updatefoldersearchclear(node) {
     const search = node.querySelector(".tumfoldersearch");
     const clear = node.querySelector(".tumfolderclear");
@@ -30,25 +21,20 @@
       row.style.display = !q || row.textContent.toLowerCase().includes(q) ? "" : "none";
     }
   }
-  function restorefolderview(node, view) {
-    if (!view) return;
-    const search = node.querySelector(".tumfoldersearch");
-    const list = node.querySelector(".tumfolderlist");
-    if (search) {
-      search.value = view.query || "";
-      updatefoldersearchclear(node);
-      filterfolderrows(list, search.value);
-    }
-    if (list) list.scrollTop = view.scroll;
-  }
-  function syncfreeform(nodes) {
+  function syncchildren(parent, nodes) {
     const keep = new Set(nodes);
-    let cursor = els.freeform.firstElementChild;
+    for (const node of [...parent.children]) {
+      if (keep.has(node) || node === (userhover && userhover.card)) continue;
+      releasefolderimages(node);
+      for (const outer of node.querySelectorAll(marqueeselector)) marqueeresize.unobserve(outer);
+      node.remove();
+    }
+    let cursor = parent.firstElementChild;
     for (const node of nodes) {
       if (node === cursor) cursor = cursor.nextElementSibling;
-      else els.freeform.insertBefore(node, cursor);
+      else if (node.parentElement === parent && parent.moveBefore) parent.moveBefore(node, cursor);
+      else parent.insertBefore(node, cursor);
     }
-    for (const node of [...els.freeform.children]) if (!keep.has(node) && node !== (userhover && userhover.card)) node.remove();
   }
   function selectionkey(node) {
     if (node.classList.contains("tumfolder")) return "folder:" + node.dataset.id;
@@ -59,6 +45,10 @@
   }
   function syncselection() {
     const selection = state.selection || new Set();
+    if (!selection.size) {
+      for (const node of els.freeform.querySelectorAll(".tumselected")) node.classList.remove("tumselected");
+      return;
+    }
     for (const node of els.freeform.querySelectorAll(".tumfolder, .tumcategory, .tumloosechip")) node.classList.toggle("tumselected", selection.has(selectionkey(node)));
     const selectedcategories = new Set([...selection].filter(key => key.startsWith("category:")).map(key => key.slice(9)));
     const selectedfolders = new Set([...selection].filter(key => key.startsWith("folder:")).map(key => key.slice(7)));
@@ -84,9 +74,11 @@
   function selectinrect(x1, y1, x2, y2, prior) {
     const left = Math.min(x1, x2), top = Math.min(y1, y2), right = Math.max(x1, x2), bottom = Math.max(y1, y2);
     const next = new Set(prior || []);
+    const intersecting = [];
     for (const node of els.freeform.querySelectorAll(".tumfolder, .tumcategory, .tumloosechip")) {
       const rect = node.getBoundingClientRect();
       if (rect.left >= left && rect.top >= top && rect.right <= right && rect.bottom <= bottom) next.add(selectionkey(node));
+      else if (node.classList.contains("tumfolder") && rect.left < right && rect.right > left && rect.top < bottom && rect.bottom > top) intersecting.push(node);
     }
     const folders = new Map(tum.folders.list().map(folder => [folder.id, folder]));
     const coveredfolders = new Set([...next].filter(key => key.startsWith("folder:")).map(key => key.slice(7)));
@@ -96,11 +88,14 @@
       const folderid = key.slice(7, key.lastIndexOf(":"));
       if (coveredfolders.has(folderid)) next.delete(key);
     }
-    for (const row of els.freeform.querySelectorAll(".tumfoldermember")) {
-      if (coveredfolders.has(row.dataset.folderid)) continue;
-      const rect = row.getBoundingClientRect();
-      if (rect.left >= left && rect.top >= top && rect.right <= right && rect.bottom <= bottom) next.add(selectionkey(row));
+    for (const node of intersecting) {
+      if (coveredfolders.has(node.dataset.id)) continue;
+      for (const row of node.querySelectorAll(".tumfoldermember")) {
+        const rect = row.getBoundingClientRect();
+        if (rect.left >= left && rect.top >= top && rect.right <= right && rect.bottom <= bottom) next.add(selectionkey(row));
+      }
     }
+    if (state.selection && next.size === state.selection.size && [...next].every(key => state.selection.has(key))) return;
     setselection(next);
   }
   function selecteditems() {
@@ -109,6 +104,7 @@
     for (const category of tum.categories.list()) if (selected.has("category:" + category.id)) out.push({type: "category", id: category.id, data: category});
     for (const folder of tum.folders.list()) if (selected.has("folder:" + folder.id)) out.push({type: "folder", id: folder.id, data: folder});
     for (const user of tum.unsorted.list()) if (selected.has("user:" + String(user.handle || "").toLowerCase())) out.push({type: "user", handle: user.handle, data: user});
+    if (![...selected].some(key => key.startsWith("member:"))) return out;
     for (const folder of tum.folders.list()) for (const member of folder.members || []) {
       const key = "member:" + folder.id + ":" + String(member.handle || "").toLowerCase();
       if (selected.has(key)) out.push({type: "foldermember", folderid: folder.id, handle: member.handle, data: member});
@@ -118,9 +114,12 @@
   const HISTORYLIMIT = 500;
   const history = {active: false, replaying: false, depth: 0, before: null, transactionbefore: null, timer: 0, past: [], future: []};
   function clonehistory(value) {return JSON.parse(JSON.stringify(value))}
+  function snapshotfolder({members, ...details}) {
+    return {...clonehistory(details), members};
+  }
   function historyprofile() {
     return {
-      folders: clonehistory(tum.folders.list()),
+      folders: tum.folders.list().map(snapshotfolder),
       categories: clonehistory(tum.categories.list()),
       unsorted: clonehistory(tum.unsorted.list())
     };
@@ -133,7 +132,7 @@
     const changes = [];
     for (const key of keys) {
       const olditem = olditems.get(key), newitem = newitems.get(key);
-      if (JSON.stringify(olditem) !== JSON.stringify(newitem)) changes.push({key, before: olditem ? clonehistory(olditem) : null, after: newitem ? clonehistory(newitem) : null});
+      if (!tum.storage.equal(olditem, newitem)) changes.push({key, before: olditem || null, after: newitem || null});
     }
     return changes;
   }
@@ -180,10 +179,10 @@
     history.transactionbefore = null;
   }
   function restorehistorylist(type, changes, version, items) {
-    const restored = new Map(items.map(item => [historykey(type, item), clonehistory(item)]));
+    const restored = new Map(items.map(item => [historykey(type, item), item]));
     for (const change of changes) {
       const value = change[version];
-      if (value) restored.set(change.key, clonehistory(value));
+      if (value) restored.set(change.key, type === "folder" ? snapshotfolder(value) : clonehistory(value));
       else restored.delete(change.key);
     }
     return [...restored.values()];
@@ -193,14 +192,14 @@
     history.replaying = true;
     clearTimeout(history.timer);
     history.timer = 0;
-    const categories = restorehistorylist("category", entry.categories, version, tum.categories.list());
-    const folders = restorehistorylist("folder", entry.folders, version, tum.folders.list());
-    const unsorted = restorehistorylist("user", entry.unsorted, version, tum.unsorted.list());
-    tum.categories.import(categories, true);
-    tum.folders.import(folders.map(folder => Object.assign({}, folder, {members: (folder.members || []).slice().reverse()})), true);
-    tum.unsorted.import(unsorted, true);
-    history.before = historyprofile();
-    history.replaying = false;
+    try {
+      if (entry.categories.length) tum.categories.import(restorehistorylist("category", entry.categories, version, tum.categories.list()), true);
+      if (entry.folders.length) tum.folders.restore(restorehistorylist("folder", entry.folders, version, tum.folders.list()));
+      if (entry.unsorted.length) tum.unsorted.import(restorehistorylist("user", entry.unsorted, version, tum.unsorted.list()), true);
+      history.before = historyprofile();
+    } finally {
+      history.replaying = false;
+    }
     clearselection();
     clearuserhover();
     render(true);
@@ -259,12 +258,14 @@
       });
     }
     const users = new Map();
+    const loose = new Map([...els.freeform.children].filter(node => node.classList.contains("tumloosechip"))
+      .map(node => [node.dataset.handle.toLowerCase(), node]));
     for (const user of tum.unsorted.list()) {
       const key = String(user.handle || "").toLowerCase();
       const direct = state.selection.has("user:" + key);
       const contained = selectedcategories.has(user.cat);
       if (!direct && !contained) continue;
-      const item = [...els.freeform.querySelectorAll(".tumloosechip")].find(node2 => String(node2.dataset.handle || "").toLowerCase() === key);
+      const item = loose.get(key);
       if (item) users.set(key, {
         handle: user.handle,
         data: user,
@@ -284,10 +285,11 @@
     let dragging = false;
     const movingnodes = [...categories, ...folders.values(), ...users.values()];
     const movingcategorynodes = new Set(categories.map(item => item.node));
-    const movingobjectnodes = new Set([...folders.values(), ...users.values()].map(item => item.node));
+    const movingobjects = [...folders.values(), ...users.values()];
+    const movingobjectnodes = new Set(movingobjects.map(item => item.node));
     const nooverlap = !!(tum.settings && tum.settings.get("nooverlap"));
     const fixedcategories = nooverlap ? (O.categorynodes || []).filter(item => !movingcategorynodes.has(item)).map(O.scope.rectof) : [];
-    const fixedobjects = nooverlap ? [...els.freeform.querySelectorAll(".tumfolder, .tumloosechip")].filter(item => !movingobjectnodes.has(item)).map(O.scope.rectof) : [];
+    const fixedobjects = nooverlap ? [...O.foldernodes, ...loose.values()].filter(item => !movingobjectnodes.has(item)).map(O.scope.rectof) : [];
     const obstacleindex = obstacles => {
       const cellsize = 384, cells = new Map();
       for (const obstacle of obstacles) {
@@ -333,7 +335,7 @@
       for (let pass = 0; pass < 80; pass++) {
         const categoryoffset = findgroupoffset(categories, categoryindex, dx, dy);
         if (categoryoffset) {dx = categoryoffset.dx; dy = categoryoffset.dy}
-        const objectoffset = findgroupoffset([...folders.values(), ...users.values()], objectindex, dx, dy);
+        const objectoffset = findgroupoffset(movingobjects, objectindex, dx, dy);
         if (objectoffset) {dx = objectoffset.dx; dy = objectoffset.dy}
         if (!categoryoffset && !objectoffset) break;
       }
@@ -407,6 +409,7 @@
   }
   let renderraf = 0, scheduledforce = false;
   function schedulerender(force) {
+    if (!root || !root.classList.contains("tumactive")) return;
     scheduledforce = scheduledforce || force === true;
     if (renderraf) return;
     renderraf = requestAnimationFrame(() => {
@@ -418,12 +421,15 @@
   }
   function render(force) {
     if (renderraf) {cancelAnimationFrame(renderraf); renderraf = 0; scheduledforce = false}
-    if (!els.freeform) return;
+    if (!els.freeform || !root.classList.contains("tumactive")) return;
     clearaffiliatetooltip();
     force = force === true;
-    const categories = new Map([...els.freeform.querySelectorAll(".tumcategory")].map(node => [node.dataset.id, node]));
-    const folders = new Map([...els.freeform.querySelectorAll(".tumfolder")].map(node => [node.dataset.id, node]));
-    const loose = new Map([...els.freeform.querySelectorAll(".tumloosechip")].map(node => [(node.dataset.handle || "").toLowerCase(), node]));
+    const categories = new Map(), folders = new Map(), loose = new Map();
+    for (const node of els.freeform.children) {
+      if (node.classList.contains("tumfolder")) folders.set(node.dataset.id, node);
+      else if (node.classList.contains("tumcategory")) categories.set(node.dataset.id, node);
+      else if (node.classList.contains("tumloosechip")) loose.set(node.dataset.handle.toLowerCase(), node);
+    }
     const changed = [], nodes = [];
     O.categorynodes = tum.categories.list().map(category => {
       const signature = rendersignature(category);
@@ -433,39 +439,35 @@
       return node;
     });
     O.foldernodes = tum.folders.list().map(folder => {
-      const grouped = state.drag && Array.isArray(state.drag.group)
-        ? state.drag.group.filter(item => item.source.type === "folder" && item.source.id === folder.id).map(item => item.data.handle.toLowerCase()).sort().join(",")
-        : "";
-      const dragging = grouped || (state.drag && state.drag.source && state.drag.source.type === "folder" && state.drag.source.id === folder.id ? state.drag.user.handle : "");
-      const signature = folderrendersignature(folder, dragging + (folder.icon ? "|icon:" + iconhtml(folder.icon) : ""));
-      const old = folders.get(folder.id);
-      let node = old;
-      if (force || !node || node._tumsignature !== signature || node.tummembers !== folder.members) {
-        const list = old && old.querySelector(".tumfolderlist");
-        const search = old && old.querySelector(".tumfoldersearch");
-        const view = old ? {scroll: list ? list.scrollTop : 0, query: search ? search.value.trim() : ""} : null;
-        node = buildfoldernode(folder);
-        node._tumsignature = signature;
-        node.tummembers = folder.members;
-        node._tumrestore = view;
-        changed.push(node);
-      }
+      const node = folders.get(folder.id) || buildfoldernode(folder.id);
+      updatefoldernode(node, folder, force);
       nodes.push(node);
       return node;
     });
-    for (const user of tum.unsorted.list()) if (user.placed !== false) {
-      const key = (user.handle || "").toLowerCase();
-      const grouped = state.drag && Array.isArray(state.drag.group) && state.drag.group.some(item => item.source.type === "unsorted" && item.data.handle.toLowerCase() === key);
-      const dragging = grouped || state.drag && state.drag.source && state.drag.source.type === "unsorted" && (state.drag.user.handle || "").toLowerCase() === key ? "dragging" : "";
-      const signature = rendersignature(user, dragging);
+    const users = tum.unsorted.list();
+    const background = users.length ? tum.theme.css() : "";
+    for (const user of users) if (user.placed !== false) {
+      const {x, y, cat, placed, ...details} = user;
+      const key = user.handle.toLowerCase();
+      const signature = rendersignature(details, background);
       let node = loose.get(key);
-      if (force || !node || node._tumsignature !== signature) {node = buildloosechip(user); node._tumsignature = signature; changed.push(node)}
+      if (!node || node._tumsignature !== signature) {
+        node = buildloosechip(user);
+        node._tumsignature = signature;
+        changed.push(node);
+      }
+      if (force || node.tumx !== x || node.tumy !== y) {
+        node.tumx = x;
+        node.tumy = y;
+        node.style.left = (x || 0) + "px";
+        node.style.top = (y || 0) + "px";
+      }
+      node.style.visibility = isdragged({type: "unsorted"}, user.handle) ? "hidden" : "";
       nodes.push(node);
     }
-    syncfreeform(nodes);
+    syncchildren(els.freeform, nodes);
     syncselection();
     if (userhover && !userhover.row.isConnected) clearuserhover();
-    for (const node of O.foldernodes) if (node._tumrestore) {restorefolderview(node, node._tumrestore); delete node._tumrestore}
     updatequickstate();
     if (changed.length) schedulemarquees(changed);
     scheduleminimap();
@@ -473,45 +475,30 @@
     if (activefolderfilters) refreshfolderfilters();
   }
 
-  let marqueeraf = 0;
-  const marqueeroots = new Set();
+  const marqueeselector = ".tumfoldername, .tumfolderdesc, .tumfoldermembername, .tumloosechipname";
   const marqueeresize = new ResizeObserver(entries => {
-    const targets = [];
-    for (const entry of entries) {
-      if (entry.target.isConnected) targets.push(entry.target);
-      else marqueeresize.unobserve(entry.target);
+    const measured = [];
+    for (const {target, contentRect: rect} of entries) {
+      if (!target.isConnected) {marqueeresize.unobserve(target); continue}
+      const inner = target.querySelector(".tummqinner");
+      if (inner && rect.width) measured.push({target, dist: inner.scrollWidth - rect.width});
     }
-    schedulemarquees(targets);
+    for (const {target, dist} of measured) {
+      if (dist > 2) {
+        target.style.setProperty("--mqshift", -dist + "px");
+        target.style.setProperty("--mqdur", Math.max(4, dist / 25).toFixed(1) + "s");
+        target.classList.add("tummarqueeon");
+      } else if (target.classList.contains("tummarqueeon")) {
+        target.classList.remove("tummarqueeon");
+        target.style.removeProperty("--mqshift");
+        target.style.removeProperty("--mqdur");
+      }
+    }
   });
   function schedulemarquees(nodes) {
-    for (const node of nodes || []) if (node) marqueeroots.add(node);
-    if (marqueeraf) return;
-    marqueeraf = requestAnimationFrame(() => {
-      marqueeraf = 0;
-      const targets = new Set();
-      for (const node of marqueeroots) {
-        if (!node.isConnected) continue;
-        if (node.matches && node.matches(".tumfoldername, .tumfolderdesc, .tumfoldermembername, .tumloosechipname")) targets.add(node);
-        for (const outer of node.querySelectorAll(".tumfoldername, .tumfolderdesc, .tumfoldermembername, .tumloosechipname")) targets.add(outer);
-      }
-      marqueeroots.clear();
-      for (const outer of targets) marqueeresize.observe(outer);
-      const measured = [...targets].map(outer => {
-        const inner = outer.querySelector(".tummqinner");
-        return {outer, dist: inner ? inner.scrollWidth - outer.clientWidth : 0};
-      });
-      for (const {outer, dist} of measured) {
-        if (dist > 2) {
-          outer.style.setProperty("--mqshift", -dist + "px");
-          outer.style.setProperty("--mqdur", Math.max(4, dist / 25).toFixed(1) + "s");
-          outer.classList.add("tummarqueeon");
-        } else {
-          outer.classList.remove("tummarqueeon");
-          outer.style.removeProperty("--mqshift");
-          outer.style.removeProperty("--mqdur");
-        }
-      }
-    });
+    for (const node of nodes) {
+      for (const outer of node.querySelectorAll(marqueeselector)) marqueeresize.observe(outer);
+    }
   }
 
   function isdragged(source, handle) {
@@ -519,7 +506,12 @@
     if (!d || !d.source || !d.user) return false;
     const matches = item => item && String(item.data.handle || "").toLowerCase() === String(handle || "").toLowerCase()
       && item.source.type === source.type && (source.type !== "folder" || item.source.id === source.id);
-    if (Array.isArray(d.group) && d.group.some(matches)) return true;
+    if (Array.isArray(d.group)) {
+      if (!d.hiddenhandles) {
+        d.hiddenhandles = new Set(d.group.map(item => (item.source.id || "") + ":" + item.data.handle.toLowerCase()));
+      }
+      if (d.hiddenhandles.has((source.id || "") + ":" + handle.toLowerCase())) return true;
+    }
     return matches({source: d.source, data: d.user});
   }
 
@@ -530,6 +522,6 @@
     for (const b of els.actionbtns) b.classList.toggle("tumdisabled", !active);
   }
 
-    Object.assign(scope, {rendersignature, updatefoldersearchclear, filterfolderrows, restorefolderview, syncfreeform, selectionkey, syncselection, setselection, clearselection, setselectionbox, selectinrect, selecteditems, clonehistory, historyprofile, historykey, historychanges, commithistory, flushhistory, queuehistory, historybegin, historyend, restorehistorylist, restorehistory, historyundo, historyredo, installhistory, startselectiondrag, schedulerender, render, schedulemarquees, isdragged, updatequickstate});
+    Object.assign(scope, {rendersignature, updatefoldersearchclear, filterfolderrows, syncchildren, selectionkey, syncselection, setselection, clearselection, setselectionbox, selectinrect, selecteditems, clonehistory, historyprofile, historykey, historychanges, commithistory, flushhistory, queuehistory, historybegin, historyend, restorehistorylist, restorehistory, historyundo, historyredo, installhistory, startselectiondrag, schedulerender, render, schedulemarquees, isdragged, updatequickstate});
   }
 })();

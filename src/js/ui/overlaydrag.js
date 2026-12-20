@@ -10,13 +10,15 @@
 
   /*//////////////////////////////////////////////////////////////////////*/
 
-  function attachfolderresize(node, f) {
+  function attachfolderresize(node) {
     const scales = Array.from({length: 13}, (_, index) => 0.5 + index * 0.125);
     for (const handle of node.querySelectorAll(".tumfolderresize")) {
       handle.addEventListener("pointerdown", e => {
         if (state.drag || state.gesture || e.button !== 0) return;
         e.preventDefault();
         e.stopPropagation();
+        const f = tum.folders.get(node.dataset.id);
+        if (!f) return;
         const edge = handle.dataset.edge || "";
         const west = edge.includes("w"), east = edge.includes("e");
         const north = edge.includes("n"), south = edge.includes("s");
@@ -42,32 +44,30 @@
           node.style.setProperty("--tumfolderheaderheight", `calc(${scaley * 288 <= 200 ? 36 : 40}px * var(--tumfolderuiscale,1))`);
         };
 
+        let lastx, lasty;
         const sizeit = ev => {
           const zoom = Number(O.zoom()) || 1;
           const dx = (ev.clientX - startx) / zoom, dy = (ev.clientY - starty) / zoom;
           const targetx = west || east ? Math.min(2, Math.max(0.5, Math.round(((oldwidth + (west ? -dx : dx)) / 200) * 8) / 8)) : oldscalex;
           const targety = north || south ? Math.min(2, Math.max(0.5, Math.round(((oldheight + (north ? -dy : dy)) / 288) * 8) / 8)) : oldscaley;
-          const xscales = west || east ? scales : [oldscalex];
-          const yscales = north || south ? scales : [oldscaley];
+          if (targetx === lastx && targety === lasty && ev.type === "pointermove") return placed;
+          lastx = targetx;
+          lasty = targety;
           const nooverlap = tum.settings && tum.settings.get("nooverlap");
-          const others = nooverlap ? [...O.els.freeform.querySelectorAll(".tumfolder, .tumloosechip")]
-            .filter(other => other !== node).map(O.scope.rectof) : [];
+          const others = nooverlap ? [...O.els.freeform.children]
+            .filter(other => other !== node && other.matches(".tumfolder, .tumloosechip")).map(O.scope.rectof) : [];
+          const xscales = others.length && (west || east) ? scales : [targetx];
+          const yscales = others.length && (north || south) ? scales : [targety];
           let best = null, bestdistance = Infinity;
           for (const scalex of xscales) for (const scaley of yscales) {
+            const distance = Math.abs(scalex - targetx) * 200 + Math.abs(scaley - targety) * 288;
+            if (distance >= bestdistance) continue;
             const width = 200 * scalex, height = 288 * scaley;
             const x = west ? right - width : oldx;
             const y = north ? bottom - height : oldy;
-            let overlap = 0;
-            for (const other of others) {
-              const overlapx = Math.max(0, Math.min(x + width, other.left + other.w) - Math.max(x, other.left));
-              const overlapy = Math.max(0, Math.min(y + height, other.top + other.h) - Math.max(y, other.top));
-              overlap += overlapx * overlapy;
-            }
-            const distance = Math.abs(scalex - targetx) * 200 + Math.abs(scaley - targety) * 288;
-            if (nooverlap ? overlap === 0 && distance < bestdistance : distance < bestdistance) {
-              best = {x, y, scalex, scaley, width, height};
-              bestdistance = distance;
-            }
+            if (others.some(other => x < other.left + other.w && x + width > other.left && y < other.top + other.h && y + height > other.top)) continue;
+            best = {x, y, scalex, scaley, width, height};
+            bestdistance = distance;
           }
           if (!best) return placed;
           placed = {x: best.x, y: best.y, scalex: best.scalex, scaley: best.scaley};
@@ -116,7 +116,7 @@
     }
   }
 
-  function attachfolderdrag(node, f) {
+  function attachfolderdrag(node) {
     const head = node.querySelector(".tumfolderhead");
     let tracking = null;
     head.addEventListener("pointerdown", e => {
@@ -125,6 +125,8 @@
       if (e.button !== undefined && e.button !== 0) return;
       if (e.target.closest(".tumfolderaction")) return;
       if (O.startselectiondrag && O.startselectiondrag(node, e)) return;
+      const f = tum.folders.get(node.dataset.id);
+      if (!f) return;
       const rect = node.getBoundingClientRect();
       const z = O.zoom();
       tracking = {
@@ -404,26 +406,26 @@
   function notefor(handle) {
     const h = (handle || "").toLowerCase();
     for (const u of tum.unsorted.list()) if (u.handle.toLowerCase() === h && u.reason) return u.reason;
-    for (const f of tum.folders.list()) for (const m of (f.members || [])) if (m.handle.toLowerCase() === h && m.reason) return m.reason;
+    for (const member of tum.folders.matches(h)) if (member.reason) return member.reason;
     return "";
   }
 
   function begindrag(user, x, y, source, group) {
     O.clearuserhover();
-    if (!user.reason) user.reason = notefor(user.handle);
+    if (!user.reason) user = {...user, reason: notefor(user.handle)};
     state.drag = {kind: "user", user, source: source || {type: "page"}, group: group || null};
     state.open = false;
     setfollowbutton(detectfollowing(user.handle) === true ? "unfollow" : "follow");
     hidesource(user.dimtargets);
     recordhidden(user.handle, user.dimtargets);
 
-    const defaultavatar = O.defaultavatarimage || "https://abs.twimg.com/sticky/default_profile_images/default_profile_0_mini.png";
+    const defaultavatar = O.scope.defaultavatarimage || "https://abs.twimg.com/sticky/default_profile_images/default_profile_0_mini.png";
     const sourceavatar = O.avatarurl(user.avatarurl);
     const isdefaultavatar = !sourceavatar || /(?:^|\/)default_profile(?:_0)?_(?:mini|normal|bigger|x96|reasonably_small)\.png(?:[?#]|$)/i.test(sourceavatar);
     const avatar = isdefaultavatar ? defaultavatar : O.miniavatarurl(sourceavatar) || defaultavatar;
     O.els.chipavatar.onerror = () => {if (O.els.chipavatar.src !== defaultavatar) O.els.chipavatar.src = defaultavatar};
     O.els.chipavatar.style.visibility = "visible";
-    O.els.chipavatar.src = avatar;
+    if (O.els.chipavatar.src !== avatar) O.els.chipavatar.src = avatar;
     O.els.chipname.innerHTML = O.emojihtml(user.displayname || user.handle);
     O.els.chiphandle.textContent = "@" + user.handle;
     O.els.chipbadges.innerHTML = O.badgeshtml(user.badges, user);

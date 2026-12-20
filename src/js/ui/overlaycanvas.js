@@ -151,7 +151,8 @@
   function nooverlapadjustbox(left, top, w, h, exclude) {
     if (!els.freeform || !(tum.settings && tum.settings.get("nooverlap"))) return {left, top};
     const GAP = 0;
-    const others = [...els.freeform.querySelectorAll(".tumfolder, .tumloosechip")].filter(n => n !== exclude).map(rectof);
+    const others = [...els.freeform.children]
+      .filter(node => node !== exclude && node.matches(".tumfolder, .tumloosechip")).map(rectof);
     let l = left, t = top;
     for (let pass = 0; pass < 10; pass++) {
       let hit = false;
@@ -169,9 +170,10 @@
   }
   function nooverlapcategorybox(left, top, w, h, exclude) {
     if (!els.freeform || !(tum.settings && tum.settings.get("nooverlap"))) return {left, top};
-    const others = [...els.freeform.querySelectorAll(".tumcategory")]
+    const others = (O.categorynodes || [])
       .filter(node => node !== exclude)
       .map(rectof);
+    if (!others.some(other => left < other.left + other.w && left + w > other.left && top < other.top + other.h && top + h > other.top)) return {left, top};
     const gap = 1;
     const xs = new Set([left]), ys = new Set([top]);
     for (const other of others) {
@@ -191,7 +193,7 @@
   }
   function nooverlapcategorysize(x, y, w, h, oldx, oldy, oldw, oldh, exclude, minw, minh, west, north, horizontal, vertical) {
     if (!els.freeform || !(tum.settings && tum.settings.get("nooverlap"))) return {x, y, w, h};
-    const others = [...els.freeform.querySelectorAll(".tumcategory")]
+    const others = (O.categorynodes || [])
       .filter(node => node !== exclude)
       .map(rectof);
     const gap = 1;

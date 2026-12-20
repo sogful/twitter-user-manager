@@ -88,9 +88,11 @@
     d.textContent = s == null ? "" : s;
     return d.innerHTML;
   }
+  const segmenter = typeof Intl !== "undefined" && Intl.Segmenter ? new Intl.Segmenter(undefined, {granularity: "grapheme"}) : null;
   function emojihtml(value, deferred = false) {
     const text = value == null ? "" : String(value);
-    const parts = typeof Intl !== "undefined" && Intl.Segmenter ? [...new Intl.Segmenter(undefined, {granularity: "grapheme"}).segment(text)].map(x => x.segment) : Array.from(text);
+    if (!/[\p{Emoji_Presentation}\ufe0f]/u.test(text)) return escapehtml(text);
+    const parts = segmenter ? Array.from(segmenter.segment(text), part => part.segment) : Array.from(text);
     return parts.map(part => {
       const emoji = /\p{Emoji_Presentation}/u.test(part) || (/\p{Emoji}/u.test(part) && part.includes("\ufe0f"));
       if (!emoji && !/[\u{1F1E6}-\u{1F1FF}]/u.test(part)) return escapehtml(part);
@@ -157,6 +159,7 @@
         else if (/business/.test(verifiedtype)) values.add("verifiedbusiness");
       }
     }
+    if (!values.size && !affiliation) return "";
     const affiliatetint = affiliate && values.has("blue") ? "blue" : null;
     const icons = {
       blue: '<svg viewBox="0 0 24 24" aria-label="Twitter Blue account" role="img"><path d="M16.5 3H2v18h15a5.5 5.5 0 0 0 4.1-9.1v-.4q.9-1.3.9-3c0-3-2.5-5.5-5.5-5.5m-.8 6q.7 0 1.3-.4-.5.8-1.1 1.2v.3c0 3-2.3 6.3-6.4 6.3q-2 0-3.5-1h.5q1.6 0 2.8-1-1.6 0-2-1.5h1c-1-.2-1.9-1.1-1.9-2.2q.5.3 1 .3a2 2 0 0 1-.6-3 7 7 0 0 0 4.6 2.3v-.5c0-1.2 1-2.2 2.2-2.2q1 0 1.7.7l1.4-.5q-.3.8-1 1.2"/></svg>',
@@ -168,16 +171,14 @@
       protected: '<svg viewBox="0 0 24 24" aria-label="Protected account" role="img"><path fill-rule="evenodd" d="M12 1.5c2.761 0 5 2.239 5 5v.745c.22.06.431.138.638.235 1.045.495 1.887 1.337 2.381 2.382.267.563.378 1.165.43 1.849.052.673.051 1.505.051 2.539 0 1.034 0 1.866-.05 2.54-.053.683-.164 1.285-.43 1.848-.495 1.045-1.337 1.887-2.382 2.381-.563.267-1.165.378-1.849.43-.673.052-1.505.051-2.539.051h-2.5c-1.034 0-1.866 0-2.54-.05-.683-.053-1.285-.164-1.848-.43-1.045-.495-1.887-1.337-2.382-2.382-.266-.563-.377-1.165-.43-1.849-.05-.673-.05-1.505-.05-2.539 0-1.034 0-1.866.05-2.54.053-.683.164-1.285.43-1.848.495-1.045 1.337-1.887 2.382-2.382.207-.097.419-.174.638-.235V6.5c0-2.761 2.239-5 5-5zM9.5 15h5v-2h-5v2zM12 3.5c-1.657 0-3 1.343-3 3v.515C9.508 7 10.088 7 10.75 7h2.5l1.405.006c.119.002.234.006.345.009V6.5c0-1.657-1.343-3-3-3z"/></svg>'
     };
     icons.translatorunbadged = icons.translator;
-    for (const type of Object.keys(icons)) icons[type] = icons[type].replace(/aria-label="[^"]*"/, `aria-label="${escapehtml(T("badge." + type))}"`);
     const badgeclass = {blue: "tumbadgeblue", verifiedgovernment: "tumbadgegov", translatorunbadged: "tumbadgetranslatorregular", translatormod: "tumbadgemod", protected: "tumbadgelock"};
     const standard = [...values].map(value => {
       const classes = ["tumbadge", badgeclass[value] || "tumbadge" + value];
       if (value === affiliatetint) classes.push("tumbadgeaffiliate");
       if (value === "translator" && user && user.translatortype === "regular") classes.push("tumbadgetranslatorregular");
       const iconvalue = value === affiliatetint && value === "blue" ? "verified" : value;
-      const icon = value === affiliatetint
-        ? icons[iconvalue].replace(/aria-label="[^"]*"/, `aria-label="${escapehtml(tum.strings.t("badge.verifiedaffiliate"))}"`)
-        : icons[iconvalue];
+      const label = T("badge." + (value === affiliatetint ? "verifiedaffiliate" : iconvalue));
+      const icon = icons[iconvalue].replace(/aria-label="[^"]*"/, `aria-label="${escapehtml(label)}"`);
       return `<span class="${classes.join(" ")}">${icon}</span>`;
     }).join("");
     const affiliateimage = affiliation ? escapehtml(miniavatarurl(affiliation.avatarurl)) : "";
@@ -624,11 +625,10 @@
 
   function showbackdrop() {
     applytheme();
+    if (root.classList.contains("tumactive")) return;
     root.classList.add("tumactive");
-    const loadvisible = () => {if (scope.loadvisiblefolderimages) scope.loadvisiblefolderimages()};
-    loadvisible();
-    setTimeout(loadvisible, 220);
-    schedulemarquees([els.freeform]);
+    schedulerender();
+    loadvisiblefolderimages();
   }
   function hidebackdrop() {
     if (state.drag || state.open || state.modalopen || state.reasonopen || state.confirmopen) return;
