@@ -219,7 +219,11 @@
       try {href = chrome.runtime.getURL("src/css/overlay.css")} catch {}
       fetch(href).then(r => r.text()).then(css => {
         const st = document.createElement("style");
-        st.textContent = css;
+        let resolvedcss = css;
+        for (const fontname of ["chirp.woff2", "chirpbold.woff2", "chirpheavy.woff2"]) {
+          try {resolvedcss = resolvedcss.replaceAll(`../../assets/fonts/${fontname}`, chrome.runtime.getURL(`assets/fonts/${fontname}`))} catch {}
+        }
+        st.textContent = resolvedcss;
         shadow.appendChild(st);
         res();
       }).catch(() => res());
