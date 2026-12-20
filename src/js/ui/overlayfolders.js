@@ -281,7 +281,7 @@
           rows.delete(member.handle);
           return row;
         }
-        const fresh = buildmemberrow(source, member);
+        const fresh = buildmemberrow(source, member, row);
         added.push(fresh);
         return fresh;
       });
@@ -485,7 +485,7 @@
     }
   }
 
-  function buildmemberrow(source, m) {
+  function buildmemberrow(source, m, previous) {
     const row = el("div", "tumfoldermember");
     row.tummember = m;
     row.dataset.handle = m.handle;
@@ -509,7 +509,7 @@
     wirecopy(row);
     wireuserhover(row, m);
     wireaffiliatebadges(row);
-    hidebrokenavatar(row, m);
+    hidebrokenavatar(row, m, previous);
     wireavatar(row.querySelector(".tumavatarwrap"), source, m);
     wireavatarrefresh(row, m);
     observefolderimages(row);
@@ -525,7 +525,7 @@
     return row;
   }
 
-  function buildloosechip(u) {
+  function buildloosechip(u, previous) {
     const chip = el("div", "tumloosechip");
     chip.dataset.handle = u.handle;
     const avatarwrap = "tumloosechipavatarwrap";
@@ -551,7 +551,7 @@
     wirecopy(chip);
     wireuserhover(chip, u);
     wireaffiliatebadges(chip);
-    hidebrokenavatar(chip, u);
+    hidebrokenavatar(chip, u, previous);
     wireavatar(chip.querySelector(".tumavatarwrap"), {type: "unsorted"}, u);
     wireavatarrefresh(chip, u);
     observefolderimages(chip);
@@ -567,16 +567,20 @@
     return chip;
   }
 
-  function hidebrokenavatar(container, user) {
+  function hidebrokenavatar(container, user, previous) {
     for (const img of container.querySelectorAll(".tumfoldermemberavatar, .tumloosechipavatar")) {
       const sourceavatar = avatarurl(user.avatarurl);
       const isdefault = !sourceavatar || /(?:^|\/)default_profile(?:_0)?_(?:mini|normal|bigger|x96|reasonably_small)\.png(?:[?#]|$)/i.test(sourceavatar);
       const avatar = isdefault ? defaultavatarimage || DEFAULT_AVATAR : miniavatarurl(sourceavatar);
-      if (!img.hasAttribute("src")) img.src = transparentavatar;
-      img.dataset.tumlazy = avatar;
-      img.dataset.tumloadedurl = avatar;
       const wrap = img.closest(".tumavatarwrap");
       if (wrap && user.avatarstale && !isdefault) wrap.classList.add("tumavatarstale");
+      const current = previous && previous.querySelector(".tumavatarwrap img");
+      if (current && current.dataset.tumloadedurl === avatar && (current.dataset.tumlazy || !current.complete || current.naturalWidth)) {
+        img.replaceWith(current);
+        continue;
+      }
+      img.dataset.tumlazy = avatar;
+      img.dataset.tumloadedurl = avatar;
       if (!isdefault) img.addEventListener("error", markstaleavatar, {once: true});
     }
   }
@@ -612,19 +616,17 @@
     }
   }
 
-  let countformat, dateformat;
+  const months = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
   function formatusercount(value) {
     const n = Number(value);
-    if (!Number.isFinite(n)) return String(value);
-    countformat ||= new Intl.NumberFormat("en-US");
-    return countformat.format(n);
+    if (!Number.isSafeInteger(n)) return String(value);
+    return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ",");
   }
   function formatuserdate(value) {
     const n = Number(value);
     const d = new Date(Number.isFinite(n) ? (n < 100000000000 ? n * 1000 : n) : value);
     if (Number.isNaN(d.getTime())) return String(value);
-    dateformat ||= new Intl.DateTimeFormat("en-GB", {day: "numeric", month: "long", year: "numeric"});
-    return dateformat.format(d);
+    return d.getDate() + " " + months[d.getMonth()] + " " + d.getFullYear();
   }
   function userhoverperday(user) {
     const value = Number(user.createdat);
@@ -735,8 +737,6 @@
     });
     row.addEventListener("pointerdown", () => clearuserhover());
   }
-
-  /*//////////////////////////////////////////////////////////////////////*/
 
   /*//////////////////////////////////////////////////////////////////////*/
 

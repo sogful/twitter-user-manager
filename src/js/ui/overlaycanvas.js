@@ -100,7 +100,7 @@
     };
     for (const f of folders) addcount((f.x || 0) + 100 * (f.scalex || 1), (f.y || 0) + 144 * (f.scaley || 1), (f.members || []).length);
     for (const u of loose) addcount(u.x || 0, u.y || 0, 1);
-    ctx.fillStyle = tum.theme.palette().text;
+    ctx.fillStyle = host.style.getPropertyValue("--tumtext") || "#e7e9ea";
     ctx.font = "700 10px Chirp, sans-serif";
     ctx.textBaseline = "middle";
     ctx.textAlign = "center";

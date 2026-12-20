@@ -452,7 +452,7 @@
       const signature = rendersignature(details, background);
       let node = loose.get(key);
       if (!node || node._tumsignature !== signature) {
-        node = buildloosechip(user);
+        node = buildloosechip(user, node);
         node._tumsignature = signature;
         changed.push(node);
       }
