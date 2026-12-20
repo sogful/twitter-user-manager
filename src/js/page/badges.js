@@ -9,42 +9,51 @@
   const SKIPHREF = /^\/(i|home|search|notifications|messages)\/?$/;
   const PROFILEPATH = /^\/([A-Za-z0-9_]+)\/?$/;
 
-  let reasonmap = new Map();
-  let membermap = new Map();
-  let accountmap = new Map();
+  let folderstate = [];
+  const looseaccounts = new Map();
+  const dotstates = new WeakMap();
   const capturedaccountmap = new Map();
   const cachedaccountmap = new Map();
+  const cachedbyid = new Map();
   const nativecheckoriginals = new WeakMap();
   const accountcache = tum.storage.create("tum.accountbadges", {global: true});
   const accountcachelimit = 500;
   const checkmarktypes = new Set(["blue", "verified", "verifiedbusiness", "verifiedgovernment", "verifiedaffiliate"]);
-  let accountcachevalues = null;
   let accountcacheload = Promise.resolve();
   let accountcachequeue = Promise.resolve();
 
   /*//////////////////////////////////////////////////////////////////////*/
 
-  function rebuildreasonmap() {
-    reasonmap = new Map();
-    membermap = new Map();
-    accountmap = new Map();
-    for (const u of tum.unsorted.list()) {
-      if (u.handle) accountmap.set(u.handle.toLowerCase(), u);
-      if (u.reason) reasonmap.set(u.handle.toLowerCase(), {handle: u.handle, reason: u.reason, sourceurl: u.sourceurl, source: {type: "unsorted"}});
+  function updatefolders(folders) {
+    if (folders.length === folderstate.length && folders.every((folder, index) => {
+      const old = folderstate[index];
+      return old.members === folder.members && old.id === folder.id && old.color === folder.color
+        && old.icon === folder.icon && old.action === folder.action;
+    })) return;
+    folderstate = folders.map(({members, id, color, icon, action}) => ({members, id, color, icon, action}));
+    schedulescan();
+  }
+  function updateloose(users) {
+    looseaccounts.clear();
+    for (const user of users) if (user.handle) looseaccounts.set(user.handle.toLowerCase(), user);
+    schedulescan();
+  }
+  function reasonfor(key, matches = tum.folders.memberships(key)) {
+    for (let index = matches.length - 1; index >= 0; index--) {
+      const {member, folder} = matches[index];
+      if (!member.reason) continue;
+      return {handle: member.handle, reason: member.reason, sourceurl: member.sourceurl, source: {type: "folder", id: folder.id}};
     }
-    for (const f of tum.folders.list()) {
-      for (const m of (f.members || [])) {
-        if (m.handle) accountmap.set(m.handle.toLowerCase(), m);
-        if (m.reason) reasonmap.set(m.handle.toLowerCase(), {handle: m.handle, reason: m.reason, sourceurl: m.sourceurl, source: {type: "folder", id: f.id}});
-        if (!membermap.has(m.handle.toLowerCase())) membermap.set(m.handle.toLowerCase(), {id: f.id, name: f.name, color: f.color, icon: f.icon, action: f.action});
-      }
-    }
-    for (const [handle, user] of cachedaccountmap) {
-      const existing = accountmap.get(handle);
-      if (existing && existing.userid && user.userid && String(existing.userid) !== String(user.userid)) continue;
-      accountmap.set(handle, existing ? mergeaccountdata(existing, user) : user);
-    }
-    for (const [handle, user] of capturedaccountmap) accountmap.set(handle, user);
+    const user = looseaccounts.get(key);
+    return user && user.reason ? {handle: user.handle, reason: user.reason, sourceurl: user.sourceurl, source: {type: "unsorted"}} : null;
+  }
+  function accountfor(key, matches = tum.folders.memberships(key)) {
+    const captured = capturedaccountmap.get(key);
+    if (captured) return captured;
+    const existing = matches.length ? matches[matches.length - 1].member : looseaccounts.get(key);
+    const cached = cachedaccountmap.get(key);
+    if (!cached || existing && !sameaccount(existing, cached)) return existing;
+    return existing ? mergeaccountdata(existing, cached) : cached;
   }
 
   function cachebadgekey(badge) {
@@ -112,57 +121,45 @@
     merged.badges = cleanaccountbadges(badges);
     return merged;
   }
+  function forgetaccount(entry) {
+    cachedaccountmap.delete(entry.handle.toLowerCase());
+    if (entry.userid) cachedbyid.delete(entry.userid);
+  }
+  function rememberaccount(user) {
+    const entry = normalizeaccount(user);
+    if (!entry) return false;
+    const key = entry.handle.toLowerCase();
+    const current = cachedaccountmap.get(key);
+    const previous = cachedbyid.get(entry.userid) || current;
+    const merged = sameaccount(previous, entry) ? mergeaccountdata(previous, entry) : entry;
+    const changed = !current || JSON.stringify(current) !== JSON.stringify(merged);
+    if (current) forgetaccount(current);
+    if (previous && previous !== current) forgetaccount(previous);
+    cachedaccountmap.set(key, merged);
+    if (merged.userid) cachedbyid.set(merged.userid, merged);
+    if (cachedaccountmap.size > accountcachelimit) forgetaccount(cachedaccountmap.values().next().value);
+    return changed;
+  }
   function loadaccountcache(values) {
-    const entries = [];
-    for (const value of Array.isArray(values) ? values : []) {
-      const entry = normalizeaccount(value);
-      if (!entry) continue;
-      for (let index = entries.length - 1; index >= 0; index--) {
-        if (entry.userid && entries[index].userid && String(entry.userid) !== String(entries[index].userid)
-          && String(entry.handle).toLowerCase() === String(entries[index].handle).toLowerCase()) entries.splice(index, 1);
-      }
-      const index = entries.findIndex(existing => sameaccount(existing, entry));
-      if (index >= 0) {
-        const prior = entries.splice(index, 1)[0];
-        entries.push(mergeaccountdata(prior, entry));
-      } else entries.push(entry);
-    }
-    accountcachevalues = entries.slice(-accountcachelimit);
     cachedaccountmap.clear();
-    for (const entry of accountcachevalues) cachedaccountmap.set(entry.handle.toLowerCase(), entry);
-    rebuildreasonmap();
+    cachedbyid.clear();
+    if (Array.isArray(values)) for (const value of values) rememberaccount(value);
     schedulescan();
   }
   function persistaccountcache(user) {
     accountcachequeue = accountcachequeue.catch(() => {}).then(async () => {
       await accountcacheload;
-      const entry = normalizeaccount(user);
-      if (!entry) return;
-      accountcachevalues = accountcachevalues.filter(existing =>
-        !(entry.userid && existing.userid && String(entry.userid) !== String(existing.userid)
-          && String(entry.handle).toLowerCase() === String(existing.handle).toLowerCase()));
-      const index = accountcachevalues.findIndex(existing => sameaccount(existing, entry));
-      if (index >= 0) {
-        const prior = accountcachevalues.splice(index, 1)[0];
-        accountcachevalues.push(mergeaccountdata(prior, entry));
-      } else accountcachevalues.push(entry);
-      accountcachevalues = accountcachevalues.slice(-accountcachelimit);
-      cachedaccountmap.clear();
-      for (const value of accountcachevalues) cachedaccountmap.set(value.handle.toLowerCase(), value);
-      rebuildreasonmap();
+      if (!rememberaccount(user)) return;
       schedulescan();
-      await accountcache.set(accountcachevalues);
+      await accountcache.set([...cachedaccountmap.values()]);
     }).catch(() => {});
     return accountcachequeue;
   }
   function clearaccountcache() {
     accountcachequeue = accountcachequeue.catch(() => {}).then(async () => {
       await accountcacheload;
-      accountcachevalues = [];
-      cachedaccountmap.clear();
       capturedaccountmap.clear();
-      rebuildreasonmap();
-      schedulescan();
+      loadaccountcache([]);
       await accountcache.set([]);
     }).catch(() => {});
     return accountcachequeue;
@@ -177,7 +174,7 @@
   }
 
   function openbadge(handle) {
-    const entry = reasonmap.get((handle || "").toLowerCase());
+    const entry = reasonfor((handle || "").toLowerCase());
     if (entry) tum.overlay.openreasonview(entry.source, entry);
   }
 
@@ -319,9 +316,10 @@
     return user.verificationkind === "blue" || user.blueverified === true || verifiedtype === "blue" || badges.includes("blue");
   }
 
-  function makeaccountbadge(handle, user, profile = false, includecheck = true, sticky = false, includetranslator = true) {
+  function makeaccountbadge(handle, user, profile, includecheck, sticky, includetranslator, existing) {
     const content = accountbadgecontent(user, includetranslator, includecheck);
     if (!content || !content.html) return null;
+    if (existing && existing.dataset.handle === handle && existing.dataset.signature === content.signature) return existing;
     const badge = document.createElement("span");
     badge.className = profile
       ? "tumpageaccountbadge tumpageprofileaccountbadge" + (sticky ? " tumpageprofilestickybadge" : "")
@@ -353,15 +351,15 @@
       const existing = namebox.querySelector(".tumpagereasonbadge");
       const accountbadge = namebox.querySelector(".tumpageaccountbadge");
       if (accountbadge) accountbadge.removeAttribute("title");
-      const entry = handle ? reasonmap.get(handle.toLowerCase()) : null;
-      const account = handle ? accountmap.get(handle.toLowerCase()) : null;
+      const key = handle && handle.toLowerCase();
+      const matches = key && tum.folders.memberships(key);
+      const entry = key && notesenabled && reasonfor(key, matches);
+      const account = key && accountfor(key, matches);
       markaffiliatecheck(namebox, account);
-      if (account || !accountbadge) {
-        const nextbadge = handle ? makeaccountbadge(handle, account, false, !hasnativecheck(namebox), false, !hasnativetranslator(namebox)) : null;
-        if (accountbadge && nextbadge && accountbadge.dataset.signature === nextbadge.dataset.signature) {
-          nextbadge.remove();
-        } else if (accountbadge) accountbadge.remove();
-        if (nextbadge && !namebox.querySelector(".tumpageaccountbadge")) {
+      if (account) {
+        const nextbadge = makeaccountbadge(handle, account, false, !hasnativecheck(namebox), false, !hasnativetranslator(namebox), accountbadge);
+        if (accountbadge && accountbadge !== nextbadge) accountbadge.remove();
+        if (nextbadge && nextbadge !== accountbadge) {
           const anchor = namebox.querySelector('a[role="link"][href^="/"]');
           const nameline = anchor && (anchor.querySelector('div[dir="ltr"]') || anchor);
           if (nameline) nameline.appendChild(nextbadge);
@@ -394,7 +392,7 @@
       return;
     }
     const handle = m[1];
-    const entry = reasonmap.get(handle.toLowerCase());
+    const entry = reasonfor(handle.toLowerCase());
     if (!entry) {
       if (existing) existing.remove();
       return;
@@ -412,7 +410,7 @@
   function scanprofileaccountbadge() {
     const m = PROFILEPATH.exec(location.pathname);
     const handle = m && m[1];
-    const user = handle ? accountmap.get(handle.toLowerCase()) : null;
+    const user = handle ? accountfor(handle.toLowerCase()) : null;
     if (!handle) {
       for (const badge of document.querySelectorAll(".tumpageprofileaccountbadge")) badge.remove();
       return;
@@ -455,9 +453,8 @@
       const existing = existingbadges[0];
       for (const badge of existingbadges) badge.removeAttribute("title");
       if (!user) {for (const badge of existingbadges) badge.remove(); continue}
-      const nextbadge = makeaccountbadge(handle, user, true, !hasnativecheck(target.box), target.sticky, !hasnativetranslator(target.box));
-      if (existing && nextbadge && existing.dataset.signature === nextbadge.dataset.signature) {
-        nextbadge.remove();
+      const nextbadge = makeaccountbadge(handle, user, true, !hasnativecheck(target.box), target.sticky, !hasnativetranslator(target.box), existing);
+      if (existing && existing === nextbadge) {
         for (const duplicate of existingbadges.slice(1)) duplicate.remove();
         continue;
       }
@@ -478,11 +475,17 @@
     return (r * 299 + g * 587 + b * 114) / 1000 >= 150 ? "#000" : "white";
   }
   function filldot(dot, entry, pagebg) {
+    const html = tum.overlay.foldericonhtml ? tum.overlay.foldericonhtml(entry) : "";
+    const old = dotstates.get(dot);
+    if (old && old.id === entry.id && old.pagebg === pagebg && old.color === entry.color && old.html === html) return;
+    if (!old || old.id !== entry.id) dot.dataset.folder = entry.id;
+    if (!old || old.pagebg !== pagebg) dot.style.borderColor = pagebg;
+    dotstates.set(dot, {id: entry.id, color: entry.color, pagebg, html});
+    if (old && old.html === html && old.color === entry.color) return;
     dot.removeAttribute("title");
     dot.style.background = entry.color;
-    dot.style.borderColor = pagebg;
     const fg = dotcontrast(entry.color);
-    dot.innerHTML = tum.overlay.foldericonhtml ? tum.overlay.foldericonhtml(entry) : "";
+    if (!old || old.html !== html) dot.innerHTML = html;
     for (const svg of dot.querySelectorAll("svg")) {
       if (svg.hasAttribute("fill")) svg.style.color = fg;
       else {svg.style.stroke = fg; svg.style.fill = "none"; svg.style.strokeWidth = "2.4"}
@@ -493,21 +496,20 @@
     for (const av of document.querySelectorAll('[data-testid^="UserAvatar-Container-"]')) {
       const m = /UserAvatar-Container-(.+)$/.exec(av.getAttribute("data-testid") || "");
       const handle = m && m[1];
-      const entry = handle ? membermap.get(handle.toLowerCase()) : null;
+      const match = handle && tum.folders.memberships(handle.toLowerCase())[0];
+      const entry = match && match.folder;
       const existing = av.querySelector(".tumpagefolderdot");
       if (!entry) {
         if (existing) existing.remove();
         continue;
       }
       if (existing) {
-        existing.dataset.folder = entry.id;
         filldot(existing, entry, pagebg);
         continue;
       }
       if (getComputedStyle(av).position === "static") av.style.position = "relative";
       const dot = document.createElement("span");
       dot.className = "tumpagefolderdot";
-      dot.dataset.folder = entry.id;
       filldot(dot, entry, pagebg);
       const stop = e => e.stopPropagation();
       for (const ev of ["pointerdown", "pointerup", "mousedown", "mouseup"]) dot.addEventListener(ev, stop, true);
@@ -540,8 +542,11 @@
 
   window.tum.badges = {
     init() {
-      tum.folders.subscribe(() => {rebuildreasonmap(); schedulescan()});
-      tum.unsorted.subscribe(() => {rebuildreasonmap(); schedulescan()});
+      tum.folders.subscribe(updatefolders);
+      tum.unsorted.subscribe(updateloose);
+      tum.iconpicker.onload(ids => {
+        if (folderstate.some(({icon}) => icon && ids.includes(icon.startsWith("/") ? "assets/svgs" + icon : icon))) schedulescan();
+      });
       accountcache.subscribe(loadaccountcache);
       accountcacheload = accountcache.get().then(loadaccountcache, () => loadaccountcache([]));
       window.addEventListener("message", event => {
@@ -560,7 +565,6 @@
         };
         capturedaccountmap.delete(handle);
         capturedaccountmap.set(handle, user);
-        accountmap.set(handle, user);
         if (capturedaccountmap.size > 500) capturedaccountmap.delete(capturedaccountmap.keys().next().value);
         persistaccountcache({...user, userid: event.data.data.restId});
         for (const namebox of document.querySelectorAll(NAMEBOXSEL)) {
@@ -571,7 +575,10 @@
         schedulescan();
       });
       if (tum.settings) tum.settings.onchange(schedulescan);
-      Promise.all([tum.folders.ready, tum.unsorted.ready]).then(() => {rebuildreasonmap(); schedulescan()});
+      Promise.all([tum.folders.ready, tum.unsorted.ready]).then(() => {
+        updatefolders(tum.folders.list());
+        updateloose(tum.unsorted.list());
+      });
       new MutationObserver(schedulescan).observe(document.body, {childList: true, subtree: true});
     },
     clearaccountcache

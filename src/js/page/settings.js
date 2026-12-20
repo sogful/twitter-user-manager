@@ -379,28 +379,33 @@
     }
     return {ok: false, retry: false, missing: handlemissing};
   }
-  function saveprofile(oldhandle, user) {
-    const members = [...tum.folders.list().flatMap(folder => folder.members || []), ...tum.unsorted.list()];
-    const key = String(oldhandle || "").toLowerCase();
-    const existing = members.filter(member => user.userid && member.userid
-      ? String(member.userid) === String(user.userid)
+  function profilematches(handle, userid) {
+    const key = String(handle || "").toLowerCase();
+    const unsorted = tum.unsorted.list().filter(member => userid && member.userid
+      ? String(member.userid) === String(userid)
       : String(member.handle || "").toLowerCase() === key);
+    return {folders: tum.folders.matches(handle, userid), unsorted};
+  }
+  function saveprofile(oldhandle, user) {
+    const {folders, unsorted} = profilematches(oldhandle, user.userid);
+    if (!folders.length && !unsorted.length) return false;
+    const existing = folders.concat(unsorted);
     const badges = new Map();
     const newbadges = Array.isArray(user.badges) ? user.badges : [];
     const freshcheckmark = typeof user.verificationkind === "string";
     const checkmarkbadges = ["blue", "verified", "verifiedbusiness", "verifiedgovernment", "verifiedaffiliate"];
-    const existingBadges = existing.flatMap(member => Array.isArray(member.badges) ? member.badges : [])
+    const existingbadges = existing.flatMap(member => Array.isArray(member.badges) ? member.badges : [])
       .filter(badge => !(freshcheckmark && checkmarkbadges.includes(badge))
         && !(user.affiliateverified === false && badge && typeof badge === "object" && badge.type === "affiliation")
         && !(typeof user.translatortype === "string" && ["translator", "translatormod"].includes(badge)));
-    for (const badge of [...existingBadges, ...newbadges]) {
+    for (const badge of [...existingbadges, ...newbadges]) {
       const key = badge && typeof badge === "object" ? "affiliation" : String(badge);
       badges.set(key, badge);
     }
     const refreshed = Object.assign({}, user, {avatarstale: !user.avatarurl && existing.some(member => member.avatarurl)}, badges.size ? {badges: [...badges.values()]} : {});
-    const folders = tum.folders.refreshmember(oldhandle, refreshed);
-    const unsorted = tum.unsorted.refreshmember(oldhandle, refreshed);
-    return folders || unsorted;
+    if (folders.length) tum.folders.refreshmember(oldhandle, refreshed);
+    if (unsorted.length) tum.unsorted.refreshmember(oldhandle, refreshed);
+    return true;
   }
   async function waitprofiledata() {
     while (true) {
@@ -421,13 +426,12 @@
     });
   }
   function markunfindable(member) {
-    const key = String(member.handle || "").toLowerCase();
-    const existing = [...tum.folders.list().flatMap(folder => folder.members || []), ...tum.unsorted.list()].find(item => member.userid && item.userid
-      ? String(item.userid) === String(member.userid)
-      : String(item.handle || "").toLowerCase() === key);
-    const user = {handle: member.handle, userid: member.userid, unfindable: true, avatarstale: !!(existing && existing.avatarurl)};
-    tum.folders.refreshmember(member.handle, user);
-    tum.unsorted.refreshmember(member.handle, user);
+    const {folders, unsorted} = profilematches(member.handle, member.userid);
+    const existing = folders[0] || unsorted[0];
+    if (!existing) return;
+    const user = {handle: member.handle, userid: member.userid, unfindable: true, avatarstale: !!existing.avatarurl};
+    if (folders.length) tum.folders.refreshmember(member.handle, user);
+    if (unsorted.length) tum.unsorted.refreshmember(member.handle, user);
   }
   const pendingenrichment = new Set();
   async function enrichprofile(handle, userid) {
